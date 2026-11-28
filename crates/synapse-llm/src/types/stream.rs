@@ -10,6 +10,11 @@ pub enum StreamEvent {
     Delta(StreamDelta),
     /// Final usage statistics (sent at stream end)
     Usage(Usage),
+    /// Prompt tokens, known as soon as the provider reports them (Anthropic
+    /// `message_start`) and well before the final usage. Read by billing so
+    /// a stream that ends early is still charged for its prompt; the gateway
+    /// consumes it and never forwards it to a client
+    PromptTokens(u32),
     /// Stream has completed
     Done,
 }

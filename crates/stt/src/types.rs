@@ -26,4 +26,25 @@ pub struct TranscriptionRequest {
 pub struct TranscriptionResponse {
     /// Transcribed text
     pub text: String,
+    /// What the provider reported it billed, used to charge the request (never
+    /// sent to the client)
+    #[serde(skip)]
+    pub usage: Option<TranscriptionUsage>,
+}
+
+/// Billable usage a provider reports for a transcription
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TranscriptionUsage {
+    /// Audio duration in seconds (Whisper `verbose_json` `duration` or
+    /// `usage.seconds`, Deepgram `metadata.duration`)
+    Seconds(f64),
+    /// Token usage (`OpenAI` GPT-4o transcription models)
+    Tokens {
+        /// Audio input tokens
+        audio_input: u64,
+        /// Text input tokens (the prompt)
+        text_input: u64,
+        /// Text output tokens (the transcript)
+        output: u64,
+    },
 }

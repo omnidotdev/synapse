@@ -1,5 +1,5 @@
 use http::StatusCode;
-use synapse_core::HttpError;
+use synapse_core::{BILLING_UNAVAILABLE_MESSAGE, HttpError};
 use thiserror::Error;
 
 /// Errors that can occur during LLM operations
@@ -61,7 +61,8 @@ pub enum LlmError {
     #[error("model {model} is not available for this API key; GET /v1/models lists the models it can use")]
     ModelNotAllowed { model: String },
 
-    /// Billing service is unavailable and fail-closed mode is configured
+    /// The managed request's spend could not be reserved because billing is
+    /// unreachable, so it was refused before the provider was called
     #[error("billing service unavailable")]
     BillingUnavailable,
 
@@ -125,7 +126,7 @@ impl HttpError for LlmError {
 
     fn client_message(&self) -> String {
         match self {
-            Self::BillingUnavailable => "billing service unavailable".to_owned(),
+            Self::BillingUnavailable => BILLING_UNAVAILABLE_MESSAGE.to_owned(),
             Self::Internal(_) => "an internal error occurred".to_owned(),
             other => other.to_string(),
         }

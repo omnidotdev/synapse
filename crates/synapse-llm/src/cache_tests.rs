@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use secrecy::SecretString;
 use synapse_cache::ResponseCache;
-use synapse_config::FailMode;
 use synapse_core::{BillingMode, RequestContext};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -19,7 +18,7 @@ use crate::spend_tests::{
 use crate::state::LlmState;
 
 async fn cached_state(provider: &MockServer, aether: &MockServer, cache: &ResponseCache) -> LlmState {
-    let mut state = llm_state(provider, aether, FailMode::Degraded).await;
+    let mut state = llm_state(provider, aether).await;
     state.set_response_cache(cache.clone());
     state
 }
@@ -47,15 +46,15 @@ fn byok(mut ctx: RequestContext) -> RequestContext {
 
 /// Credit wallet that covers any check and accepts any deduct
 async fn mount_funded_wallet(aether: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path_regex(r"^/credits/facet/user/[a-z0-9_]+/check$"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/credits/facet/user/[a-z0-9_]+/holds$"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .mount(aether)
         .await;
     Mock::given(method("POST"))
-        .and(path_regex(r"^/credits/facet/user/[a-z0-9_]+/deduct$"))
+        .and(path_regex(r"^/credits/facet/user/[a-z0-9_]+/holds/settle$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": 46.0
         })))
@@ -155,16 +154,18 @@ async fn a_managed_cache_hit_runs_the_spend_check_and_is_refused_with_402() {
     mount_completion(&provider, 1).await;
     mount_funded_wallet(&funded).await;
     mount_usage_meters(&funded).await;
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": false, "balance": 0.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .respond_with(
+            ResponseTemplate::new(402).set_body_json(
+                serde_json::json!({ "error": "Insufficient credits", "balance": 0.0, "available": 0.0 }),
+            ),
+        )
         .expect(1)
         .named("a cache hit is checked like a live request")
         .mount(&broke)
         .await;
-    Mock::given(path_regex(r"/(deduct|record)$"))
+    Mock::given(path_regex(r"/(settle|record)$"))
         .respond_with(ResponseTemplate::new(200))
         .expect(0)
         .named("a refused cache hit is never served or billed")
@@ -197,18 +198,18 @@ async fn a_managed_cache_hit_is_metered_and_deducted_like_a_served_request() {
     let (provider, aether) = (MockServer::start().await, MockServer::start().await);
     mount_completion(&provider, 1).await;
     mount_usage_meters(&aether).await;
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .and(QueryApprox("amount", ESTIMATED_CREDITS / 100.0))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .and(BodyApprox("amount", ESTIMATED_CREDITS / 100.0))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .expect(2)
         .named("live request and cache hit are both checked")
         .mount(&aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/facet/user/usr_1/deduct"))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
         .and(BodyApprox("amount", ACTUAL_USD))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": 46.0
@@ -234,10 +235,10 @@ async fn a_managed_cache_hit_is_metered_and_deducted_like_a_served_request() {
     );
 
     // Each charge is its own event with a fresh idempotency key
-    let deducts = requests_to(&aether, "/credits/facet/user/usr_1/deduct").await;
+    let deducts = requests_to(&aether, "/credits/facet/user/usr_1/holds/settle").await;
     let keys: Vec<_> = deducts
         .iter()
-        .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["idempotencyKey"].clone())
+        .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["holdKey"].clone())
         .collect();
     assert_eq!(keys.len(), 2);
     assert_ne!(keys[0], keys[1]);

@@ -6,7 +6,7 @@ use crate::{
     error::SttError,
     http_client::http_client,
     request::RequestContext,
-    types::{TranscriptionRequest, TranscriptionResponse},
+    types::{TranscriptionRequest, TranscriptionResponse, TranscriptionUsage},
 };
 
 use super::SttProvider;
@@ -38,6 +38,15 @@ impl DeepgramProvider {
 #[derive(serde::Deserialize)]
 struct DeepgramResponse {
     results: DeepgramResults,
+    #[serde(default)]
+    metadata: Option<DeepgramMetadata>,
+}
+
+#[derive(serde::Deserialize)]
+struct DeepgramMetadata {
+    /// Audio duration in seconds
+    #[serde(default)]
+    duration: Option<f64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -126,7 +135,15 @@ impl SttProvider for DeepgramProvider {
 
         tracing::debug!("Deepgram transcription complete");
 
-        Ok(TranscriptionResponse { text: transcript })
+        let usage = result
+            .metadata
+            .and_then(|metadata| metadata.duration)
+            .map(TranscriptionUsage::Seconds);
+
+        Ok(TranscriptionResponse {
+            text: transcript,
+            usage,
+        })
     }
 
     fn name(&self) -> &str {

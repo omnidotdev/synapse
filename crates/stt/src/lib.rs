@@ -7,6 +7,8 @@
 
 mod error;
 mod http_client;
+#[cfg(feature = "billing")]
+mod pricing;
 mod provider;
 mod request;
 mod server;
@@ -24,7 +26,7 @@ pub use error::{Result, SttError};
 use request::ExtractMultipart;
 pub use request::RequestContext;
 pub use server::{Server, SttServerBuilder};
-pub use types::{TranscriptionRequest, TranscriptionResponse};
+pub use types::{TranscriptionRequest, TranscriptionResponse, TranscriptionUsage};
 
 /// Build the STT server from configuration
 ///

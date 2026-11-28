@@ -7,6 +7,8 @@ use url::Url;
 use crate::circuit::CircuitBreaker;
 use crate::error::BillingError;
 use crate::paying::{PayingCustomerGate, TIER_FEATURE_KEY, WalletAccess, is_paid_tier};
+use crate::reserve::RetryPolicy;
+use crate::retry::{SettlementRetries, is_retryable};
 use crate::spend::{SpendCharge, SpendCheck, SpendPolicy, SpendSettlement, SpendTarget, usd_to_credits};
 use crate::types::{
     CheckUsageResponse, CreditCheckResponse, CreditDeductRequest, CreditDeductResponse, CreditFundingResponse,
@@ -20,12 +22,14 @@ use crate::types::{
 /// (each request resolves its own product from the API key).
 #[derive(Clone)]
 pub struct AetherClient {
-    http: reqwest::Client,
-    base_url: Url,
-    service_api_key: SecretString,
-    circuit: CircuitBreaker,
-    spend_policy: SpendPolicy,
-    paying_customer_gate: Option<PayingCustomerGate>,
+    pub(crate) http: reqwest::Client,
+    pub(crate) base_url: Url,
+    pub(crate) service_api_key: SecretString,
+    pub(crate) circuit: CircuitBreaker,
+    pub(crate) spend_policy: SpendPolicy,
+    pub(crate) paying_customer_gate: Option<PayingCustomerGate>,
+    retries: SettlementRetries,
+    pub(crate) settle_retry: RetryPolicy,
 }
 
 impl AetherClient {
@@ -48,7 +52,30 @@ impl AetherClient {
             circuit: CircuitBreaker::new(),
             spend_policy: SpendPolicy::default(),
             paying_customer_gate: None,
+            retries: SettlementRetries::default(),
+            settle_retry: RetryPolicy::default(),
         })
+    }
+
+    /// Retry settlements Aether could not take after `base_delay` (doubling
+    /// per attempt), instead of the default 5 seconds
+    #[must_use]
+    pub fn with_settlement_retry_delay(mut self, base_delay: Duration) -> Self {
+        self.retries = SettlementRetries::new(10_000, base_delay);
+        self
+    }
+
+    /// Retry hold settlements and releases with `policy` (tests shorten it)
+    #[must_use]
+    pub const fn with_settle_retry(mut self, policy: RetryPolicy) -> Self {
+        self.settle_retry = policy;
+        self
+    }
+
+    /// Settlements waiting for a retry because Aether was unavailable
+    #[must_use]
+    pub fn queued_settlements(&self) -> usize {
+        self.retries.len()
     }
 
     /// Whether managed spend billed to `app_id` is charged to the pooled
@@ -65,7 +92,7 @@ impl AetherClient {
     /// answered and refused that one request, so it must not open the circuit
     /// for every caller: wallet-billed spend checks fail closed while the
     /// circuit is open
-    async fn read_response<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn read_response<T: serde::de::DeserializeOwned>(
         &self,
         result: Result<reqwest::Response, reqwest::Error>,
     ) -> Result<T, BillingError> {
@@ -219,7 +246,7 @@ impl AetherClient {
     /// tier costs one Aether call. A decision is cached in `gate`; a failure
     /// to reach Aether is returned for the caller's fail mode and never
     /// cached
-    async fn wallet_access_with(
+    pub(crate) async fn wallet_access_with(
         &self,
         gate: &PayingCustomerGate,
         app_id: &str,
@@ -267,6 +294,37 @@ impl AetherClient {
         entity_id: &str,
         charge: &SpendCharge,
     ) -> Result<SpendSettlement, BillingError> {
+        let result = self.settle_once(app_id, entity_type, entity_id, charge).await;
+        if let Err(ref e) = result {
+            // The request was already served, so a charge lost to an Aether
+            // outage (the circuit open, a failed connection, a 5xx) is
+            // queued and retried under the same idempotency key rather than
+            // only logged. A charge Aether refused is never retried
+            if is_retryable(e) {
+                tracing::warn!(
+                    error = %e,
+                    app_id,
+                    entity_id,
+                    amount_usd = charge.amount_usd,
+                    idempotency_key = %charge.idempotency_key,
+                    "Aether unavailable for a settlement, queued for retry"
+                );
+                self.retries.enqueue(self, app_id, entity_type, entity_id, charge);
+            } else if self.spend_policy.target(app_id) == SpendTarget::Wallet {
+                log_unsettled_debit(app_id, entity_type, entity_id, charge, e);
+            }
+        }
+        result
+    }
+
+    /// Charge a settlement once, with no retry
+    pub(crate) async fn settle_once(
+        &self,
+        app_id: &str,
+        entity_type: &str,
+        entity_id: &str,
+        charge: &SpendCharge,
+    ) -> Result<SpendSettlement, BillingError> {
         match self.spend_policy.target(app_id) {
             SpendTarget::Wallet => {
                 // The request was already served, so the debit is a
@@ -280,10 +338,7 @@ impl AetherClient {
                     reference_id: None,
                     settle: true,
                 };
-                if let Err(e) = self.deduct_credits(app_id, entity_type, entity_id, &request).await {
-                    log_unsettled_debit(app_id, entity_type, entity_id, charge, &e);
-                    return Err(e);
-                }
+                self.deduct_credits(app_id, entity_type, entity_id, &request).await?;
                 Ok(SpendSettlement::Wallet)
             }
             SpendTarget::Allowance { meter_key } => {
@@ -601,7 +656,7 @@ impl AetherClient {
 
 /// Whether a non-success Aether status means Aether is unavailable, as
 /// opposed to refusing one well-formed request
-fn counts_as_outage(status: reqwest::StatusCode) -> bool {
+pub(crate) fn counts_as_outage(status: reqwest::StatusCode) -> bool {
     status.is_server_error()
         || status == reqwest::StatusCode::REQUEST_TIMEOUT
         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -612,7 +667,8 @@ fn counts_as_outage(status: reqwest::StatusCode) -> bool {
 /// The upstream spend already happened, so a lost debit is unbilled usage
 /// that must be reconciled by hand. Logged once at error level with every
 /// field needed to replay the debit (the idempotency key makes a replay
-/// safe); never retried here, so a debit Aether refuses cannot loop
+/// safe). Only a debit Aether refused lands here; one lost to an outage is
+/// queued for retry instead, so a refused debit cannot loop
 fn log_unsettled_debit(app_id: &str, entity_type: &str, entity_id: &str, charge: &SpendCharge, error: &BillingError) {
     let status = match error {
         BillingError::Api { status, .. } => Some(*status),
@@ -1055,6 +1111,86 @@ mod tests {
         let result = client.settle_spend("facet", "user", "usr_1", &charge(0.015)).await;
 
         assert!(matches!(result, Err(BillingError::Api { status: 422, .. })));
+    }
+
+    #[tokio::test]
+    async fn a_settlement_lost_to_an_outage_is_retried_with_the_same_key() {
+        let server = MockServer::start().await;
+
+        // Aether is down for the first debit, then back
+        Mock::given(method("POST"))
+            .and(path("/credits/facet/user/usr_1/deduct"))
+            .and(body_partial_json(serde_json::json!({ "idempotencyKey": "k1" })))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/credits/facet/user/usr_1/deduct"))
+            .and(body_partial_json(serde_json::json!({ "idempotencyKey": "k1" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true, "balance": 1.0
+            })))
+            .expect(1)
+            .named("the retry carries the original idempotency key")
+            .mount(&server)
+            .await;
+
+        let client =
+            posture_client(&format!("{}/", server.uri())).with_settlement_retry_delay(Duration::from_millis(20));
+        let charge = SpendCharge {
+            idempotency_key: "k1".to_owned(),
+            ..charge(0.015)
+        };
+
+        let result = client.settle_spend("facet", "user", "usr_1", &charge).await;
+        assert!(matches!(result, Err(BillingError::Api { status: 503, .. })));
+        assert_eq!(client.queued_settlements(), 1);
+
+        for _ in 0..100 {
+            if client.queued_settlements() == 0 && server.received_requests().await.unwrap_or_default().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(client.queued_settlements(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_settlement_refused_by_aether_is_not_queued() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/credits/facet/user/usr_1/deduct"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client =
+            posture_client(&format!("{}/", server.uri())).with_settlement_retry_delay(Duration::from_millis(10));
+
+        let _ = client.settle_spend("facet", "user", "usr_1", &charge(0.015)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(client.queued_settlements(), 0);
+    }
+
+    #[test]
+    fn retryable_settlement_errors_are_outages_only() {
+        use crate::retry::is_retryable;
+
+        let api = |status| BillingError::Api {
+            status,
+            message: String::new(),
+        };
+        assert!(is_retryable(&BillingError::CircuitOpen));
+        assert!(is_retryable(&api(503)));
+        assert!(is_retryable(&api(429)));
+        assert!(is_retryable(&api(408)));
+        assert!(!is_retryable(&api(400)));
+        assert!(!is_retryable(&api(402)));
+        assert!(!is_retryable(&api(422)));
     }
 
     #[test]

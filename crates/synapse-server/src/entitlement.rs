@@ -293,6 +293,24 @@ async fn handle_aether_error(
     request: Request,
     next: Next,
 ) -> Response {
+    match serve_without_aether(fail_mode, &error, request) {
+        Ok(request) => next.run(request).await,
+        Err(response) => *response,
+    }
+}
+
+/// Decide how a request is served when Aether is unreachable
+///
+/// A request let through (`Degraded` or `Open`) carries the fallback token
+/// limits for its fail mode, so the guardrails middleware clamps its tokens
+/// exactly as it would a request whose entitlements resolved. Without them a
+/// degraded request would skip the emergency ceiling entirely, since the
+/// limits are otherwise only resolved after every entitlement check passes
+fn serve_without_aether(
+    fail_mode: &FailMode,
+    error: &synapse_billing::BillingError,
+    mut request: Request,
+) -> Result<Request, Box<Response>> {
     match fail_mode {
         FailMode::Degraded => {
             // Alert-level: a degraded serve means Aether is down and spend is
@@ -301,21 +319,29 @@ async fn handle_aether_error(
                 error = %error,
                 "Aether unreachable, allowing request through under emergency token cap (degraded mode)"
             );
-            next.run(request).await
+            request.extensions_mut().insert(fallback_token_limits(fail_mode));
+            Ok(request)
         }
         FailMode::Open => {
             tracing::warn!(
                 error = %error,
                 "Aether unreachable, allowing request through (fail-open mode)"
             );
-            next.run(request).await
+            request.extensions_mut().insert(fallback_token_limits(fail_mode));
+            Ok(request)
         }
         FailMode::Closed => {
             tracing::error!(
                 error = %error,
                 "Aether unreachable, rejecting request (fail-closed mode)"
             );
-            (StatusCode::SERVICE_UNAVAILABLE, "billing service unavailable").into_response()
+            Err(Box::new(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    synapse_core::BILLING_UNAVAILABLE_MESSAGE,
+                )
+                    .into_response(),
+            ))
         }
     }
 }
@@ -337,5 +363,33 @@ mod tests {
     #[test]
     fn fallback_uses_free_tier_under_closed() {
         assert_eq!(fallback_token_limits(&FailMode::Closed), TokenLimits::FREE_TIER);
+    }
+
+    fn outage() -> synapse_billing::BillingError {
+        synapse_billing::BillingError::CircuitOpen
+    }
+
+    #[test]
+    fn a_degraded_serve_carries_the_emergency_token_limits() {
+        let request = serve_without_aether(&FailMode::Degraded, &outage(), Request::new(axum::body::Body::empty()))
+            .expect("degraded serves the request");
+
+        assert_eq!(request.extensions().get::<TokenLimits>(), Some(&TokenLimits::EMERGENCY));
+    }
+
+    #[test]
+    fn an_open_serve_carries_the_free_tier_token_limits() {
+        let request = serve_without_aether(&FailMode::Open, &outage(), Request::new(axum::body::Body::empty()))
+            .expect("open serves the request");
+
+        assert_eq!(request.extensions().get::<TokenLimits>(), Some(&TokenLimits::FREE_TIER));
+    }
+
+    #[test]
+    fn a_closed_outage_is_refused_with_503() {
+        let response = serve_without_aether(&FailMode::Closed, &outage(), Request::new(axum::body::Body::empty()))
+            .expect_err("closed refuses the request");
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

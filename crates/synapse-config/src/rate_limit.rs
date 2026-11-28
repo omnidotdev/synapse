@@ -14,6 +14,16 @@ pub struct RateLimitConfig {
     /// Per-IP rate limit
     #[serde(default)]
     pub per_ip: Option<RequestRateLimit>,
+    /// Per-entity rate limit, keyed by the authenticated key's billing
+    /// identity (product, entity type, entity id), so one account cannot
+    /// exhaust the global limit for everyone. Server-to-server callers share
+    /// one IP, so the per-IP limit cannot tell their users apart
+    #[serde(default)]
+    pub per_entity: Option<RequestRateLimit>,
+    /// Most requests one billing identity may have in flight at once (a
+    /// streamed response counts until it finishes), per gateway replica
+    #[serde(default)]
+    pub max_concurrent_per_entity: Option<u32>,
     /// Token-based rate limits for LLM
     #[serde(default)]
     pub tokens: Option<TokenRateLimitConfig>,

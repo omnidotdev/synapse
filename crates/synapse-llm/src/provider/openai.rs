@@ -25,6 +25,17 @@ fn is_canonical_openai(base_url: &Url) -> bool {
     base_url.host_str().is_some_and(|h| h == "api.openai.com")
 }
 
+/// Send the output limit under the name the upstream accepts
+///
+/// `OpenAI` itself takes `max_completion_tokens` on every chat model and
+/// rejects `max_tokens` on its reasoning models, so a limit the gateway sets
+/// must not break them. Compatible APIs keep `max_tokens`, the name they know
+fn output_limit_for(wire_request: &mut OpenAiRequest, base_url: &Url) {
+    if is_canonical_openai(base_url) && wire_request.max_completion_tokens.is_none() {
+        wire_request.max_completion_tokens = wire_request.max_tokens.take();
+    }
+}
+
 /// OpenAI-compatible provider
 pub struct OpenAiProvider {
     name: String,
@@ -100,7 +111,8 @@ impl Provider for OpenAiProvider {
         request: &CompletionRequest,
         context: &RequestContext,
     ) -> Result<CompletionResponse, LlmError> {
-        let wire_request: OpenAiRequest = request.into();
+        let mut wire_request: OpenAiRequest = request.into();
+        output_limit_for(&mut wire_request, &self.base_url);
 
         let api_key = self.resolve_api_key(context);
         let extra_headers = apply_header_rules(context.headers(), &self.header_rules);
@@ -155,6 +167,7 @@ impl Provider for OpenAiProvider {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent, LlmError>> + Send>>, LlmError> {
         let mut wire_request: OpenAiRequest = request.into();
         wire_request.stream = Some(true);
+        output_limit_for(&mut wire_request, &self.base_url);
 
         // Only send stream_options to canonical OpenAI; many compatible
         // APIs (NVIDIA NIM, etc.) reject the unsupported parameter
@@ -226,5 +239,51 @@ impl Provider for OpenAiProvider {
             .flat_map(futures_util::stream::iter);
 
         Ok(Box::pin(mapped))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wire_request(max_tokens: Option<u32>) -> OpenAiRequest {
+        let mut request: OpenAiRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-test",
+            "messages": [{ "role": "user", "content": "hi" }],
+        }))
+        .unwrap();
+        request.max_tokens = max_tokens;
+        request
+    }
+
+    #[test]
+    fn openai_itself_gets_the_limit_as_max_completion_tokens() {
+        let mut request = wire_request(Some(512));
+        output_limit_for(&mut request, &"https://api.openai.com/v1".parse().unwrap());
+
+        assert_eq!(request.max_tokens, None);
+        assert_eq!(request.max_completion_tokens, Some(512));
+    }
+
+    #[test]
+    fn a_compatible_api_keeps_max_tokens() {
+        let mut request = wire_request(Some(512));
+        output_limit_for(&mut request, &"https://integrate.example.com/v1".parse().unwrap());
+
+        assert_eq!(request.max_tokens, Some(512));
+        assert_eq!(request.max_completion_tokens, None);
+    }
+
+    #[test]
+    fn an_inbound_max_completion_tokens_bounds_the_request() {
+        let request: OpenAiRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-test",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_completion_tokens": 300,
+        }))
+        .unwrap();
+        let internal: CompletionRequest = request.into();
+
+        assert_eq!(internal.params.max_tokens, Some(300));
     }
 }

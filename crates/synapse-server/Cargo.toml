@@ -11,6 +11,7 @@ repository.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 axum-server.workspace = true
+futures-util.workspace = true
 http.workspace = true
 jwt-compact.workspace = true
 mini-moka.workspace = true
@@ -38,6 +39,7 @@ tokio-util.workspace = true
 tower.workspace = true
 tower-http = { workspace = true, features = ["cors", "trace"] }
 tracing.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 synapse-cache = { workspace = true, features = ["test-util"] }

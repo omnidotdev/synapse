@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use futures_util::StreamExt;
 use secrecy::SecretString;
 use synapse_billing::{AetherClient, MeterKeys, UsageRecorder};
-use synapse_config::{FailMode, LlmConfig, LlmProviderConfig, LlmProviderType, ModelConfig, ModelProfileConfig};
+use synapse_config::{LlmConfig, LlmProviderConfig, LlmProviderType, ModelConfig, ModelProfileConfig};
 use synapse_core::MarginPolicy;
 use url::Url;
 use wiremock::matchers::{body_partial_json, method, path};
@@ -64,7 +64,7 @@ async fn llm_state(provider: &MockServer, aether: &MockServer) -> LlmState {
     )
     .unwrap();
     state.set_usage_recorder(UsageRecorder::new(client.clone(), MeterKeys::default()));
-    state.set_billing_client(client, synapse_config::SpendFailModes::uniform(FailMode::Closed));
+    state.set_billing_client(client);
     state
 }
 
@@ -83,15 +83,15 @@ fn anthropic_request(stream: bool) -> CompletionRequest {
 }
 
 async fn mount_wallet(aether: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .mount(aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/facet/user/usr_1/deduct"))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
         .and(BodyApprox("amount", THINKING_ACTUAL_USD))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": 37.8
@@ -195,5 +195,5 @@ async fn streamed_thinking_tokens_are_billed() {
     }
 
     assert_eq!(text, "done", "thinking is never mixed into the answer text");
-    wait_for_request(&aether, "/credits/facet/user/usr_1/deduct").await;
+    wait_for_request(&aether, "/credits/facet/user/usr_1/holds/settle").await;
 }

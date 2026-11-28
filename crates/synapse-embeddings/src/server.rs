@@ -1,5 +1,5 @@
 use secrecy::SecretString;
-use synapse_config::{EmbeddingsProviderConfig, EmbeddingsProviderType, FailMode, SpendFailModes};
+use synapse_config::{EmbeddingsProviderConfig, EmbeddingsProviderType};
 use synapse_core::RequestContext;
 
 use crate::{
@@ -17,10 +17,6 @@ pub struct Server {
     /// Billing client for pre-request credit checks
     #[cfg(feature = "billing")]
     billing_client: Option<synapse_billing::AetherClient>,
-    /// Behavior when billing service is unreachable during a spend check, by
-    /// where the request's spend is charged
-    #[cfg(feature = "billing")]
-    billing_fail_mode: SpendFailModes,
     #[cfg(feature = "billing")]
     margins: synapse_core::MarginPolicy,
 }
@@ -38,14 +34,8 @@ impl Server {
     ///
     /// Must be called before the server is shared with handlers.
     #[cfg(feature = "billing")]
-    pub fn set_billing_client(
-        &mut self,
-        client: synapse_billing::AetherClient,
-        fail_modes: SpendFailModes,
-        margins: synapse_core::MarginPolicy,
-    ) {
+    pub fn set_billing_client(&mut self, client: synapse_billing::AetherClient, margins: synapse_core::MarginPolicy) {
         self.billing_client = Some(client);
-        self.billing_fail_mode = fail_modes;
         self.margins = margins;
     }
 
@@ -63,7 +53,9 @@ impl Server {
     ///
     /// Routes to a provider based on the model name in the request.
     /// Model format: "provider/model" (e.g. "openai/text-embedding-3-small").
-    /// If no provider prefix, uses the first configured provider.
+    /// If no provider prefix, uses the first configured provider. A managed
+    /// request is priced from the model's published rate and refused when the
+    /// model has none
     pub async fn embed(
         &self,
         request: &EmbeddingRequest,
@@ -93,23 +85,35 @@ impl Server {
         )
         .map_err(|e| EmbeddingsError::InvalidRequest(e.to_string()))?;
 
-        // Pre-request spend check for managed billing
+        // A managed request is priced, or refused, before the provider is
+        // called, and spend-checked on an estimate of ~4 characters per token
         #[cfg(feature = "billing")]
-        {
-            // Estimate tokens from input text length (~4 chars per token)
-            let estimated_tokens: usize = request.input.as_vec().iter().map(|s| s.len() / 4).sum();
-            #[allow(clippy::cast_precision_loss)]
-            let estimated_cost = self.charge(
-                context,
-                provider.key_provider(),
-                estimated_tokens as f64 * EMBEDDING_USD_PER_TOKEN,
-            );
-            if estimated_cost > 0.0 {
-                self.check_spend(context, estimated_cost).await?;
+        let per_mtok = managed_embedding_price(context, provider.key_provider(), provider.name(), &request.model)?;
+        #[cfg(feature = "billing")]
+        let held = match per_mtok {
+            Some(price) => {
+                let estimated_tokens: usize = request.input.as_vec().iter().map(|s| s.len().div_ceil(4)).sum();
+                let estimated_cost = self.charge(
+                    context,
+                    provider.key_provider(),
+                    crate::pricing::embedding_usd(price, u64::try_from(estimated_tokens).unwrap_or(u64::MAX)),
+                );
+                self.reserve_spend(context, estimated_cost).await?
             }
-        }
+            None => None,
+        };
 
-        let response = provider.embed(request, context, api_key).await?;
+        let response = match provider.embed(request, context, api_key).await {
+            Ok(response) => response,
+            Err(e) => {
+                // Nothing was served, so the reservation is freed uncharged
+                #[cfg(feature = "billing")]
+                if let Some(reservation) = held {
+                    reservation.release();
+                }
+                return Err(e);
+            }
+        };
 
         // Post-request billing: record usage and charge the actual cost
         #[cfg(feature = "billing")]
@@ -122,14 +126,12 @@ impl Server {
             let request_id = uuid::Uuid::new_v4().to_string();
             let prompt_tokens = response.usage.prompt_tokens;
             // Marked up by the vendor the provider calls, like its BYOK key
-            let charged_usd = self.charge(
-                context,
-                provider.key_provider(),
-                f64::from(prompt_tokens) * EMBEDDING_USD_PER_TOKEN,
-            );
+            let base_cost = per_mtok.map_or(0.0, |price| {
+                crate::pricing::embedding_usd(price, u64::from(prompt_tokens))
+            });
+            let charged_usd = self.charge(context, provider.key_provider(), base_cost);
             self.record_usage(context, pname, &request.model, prompt_tokens, &request_id);
-            self.settle_spend(context, pname, &request.model, charged_usd, &request_id)
-                .await;
+            Self::settle_spend(held, pname, &request.model, charged_usd).await;
             synapse_core::report_served_usage(
                 &context.parts.extensions,
                 synapse_core::ServedUsage {
@@ -146,68 +148,57 @@ impl Server {
         Ok(response)
     }
 
-    /// Check that the estimated cost is covered: by the credit wallet, or by
-    /// the product's included allowance when it includes AI in its tier
+    /// Reserve the estimated cost before serving: a hold on the credit
+    /// wallet, or a check of the product's included allowance
+    ///
+    /// Fails closed: a managed request is refused when billing cannot be
+    /// reached, since its reservation is the only bound on its spend
     #[cfg(feature = "billing")]
-    async fn check_spend(&self, context: &RequestContext, estimated_cost: f64) -> crate::error::Result<()> {
+    async fn reserve_spend(
+        &self,
+        context: &RequestContext,
+        estimated_cost: f64,
+    ) -> crate::error::Result<Option<synapse_billing::Reservation>> {
         let Some(ref client) = self.billing_client else {
-            return Ok(());
+            return Ok(None);
         };
 
         let Some(ref identity) = context.billing_identity else {
-            return Ok(());
+            return Ok(None);
         };
 
         if identity.mode != synapse_core::BillingMode::Managed {
-            return Ok(());
+            return Ok(None);
         }
 
         match client
-            .check_spend(
+            .reserve_spend(
                 &identity.app_id,
                 &identity.entity_type,
                 &identity.entity_id,
                 estimated_cost,
+                false,
+                "embedding",
             )
             .await
         {
-            Ok(synapse_billing::SpendCheck::Allowed) => Ok(()),
-            Ok(synapse_billing::SpendCheck::InsufficientCredits { balance }) => {
+            Ok(synapse_billing::Reserve::Reserved(reservation)) => Ok(Some(*reservation)),
+            Ok(synapse_billing::Reserve::InsufficientCredits { balance }) => {
                 Err(EmbeddingsError::InvalidRequest(format!(
                     "insufficient credits: estimated cost ${estimated_cost:.4} exceeds available balance ${balance:.4}"
                 )))
             }
-            Ok(synapse_billing::SpendCheck::AllowanceExhausted) => Err(EmbeddingsError::AllowanceExhausted),
+            Ok(synapse_billing::Reserve::AllowanceExhausted) => Err(EmbeddingsError::AllowanceExhausted),
             // A free account that never bought credits may not spend the wallet
-            Ok(synapse_billing::SpendCheck::PaymentRequired) => Err(EmbeddingsError::PaymentRequired),
-            // A wallet-billed request follows `wallet_fail_mode` (closed by
-            // default): its balance is the only bound on its spend
-            Err(e) => match self.billing_fail_mode.for_spend(client.bills_wallet(&identity.app_id)) {
-                FailMode::Degraded => {
-                    tracing::error!(
-                        error = %e,
-                        entity_id = %identity.entity_id,
-                        "spend check failed, allowing embeddings request (degraded mode)"
-                    );
-                    Ok(())
-                }
-                FailMode::Open => {
-                    tracing::warn!(
-                        error = %e,
-                        entity_id = %identity.entity_id,
-                        "spend check failed, allowing embeddings request (fail-open mode)"
-                    );
-                    Ok(())
-                }
-                FailMode::Closed => {
-                    tracing::error!(
-                        error = %e,
-                        entity_id = %identity.entity_id,
-                        "spend check failed, rejecting embeddings request (fail-closed mode)"
-                    );
-                    Err(EmbeddingsError::BillingUnavailable)
-                }
-            },
+            Ok(synapse_billing::Reserve::PaymentRequired) => Err(EmbeddingsError::PaymentRequired),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    entity_id = %identity.entity_id,
+                    "spend reservation failed, refusing managed embedding request (fail closed)"
+                );
+                Err(EmbeddingsError::BillingUnavailable)
+            }
         }
     }
 
@@ -245,57 +236,51 @@ impl Server {
         });
     }
 
-    /// Charge the actual cost after a successful embedding request to the credit wallet, or to the
-    /// product's included allowance
+    /// Settle the reservation at the actual cost of the served request
     #[cfg(feature = "billing")]
     async fn settle_spend(
-        &self,
-        context: &RequestContext,
+        held: Option<synapse_billing::Reservation>,
         provider_name: &str,
         model_id: &str,
         actual_cost: f64,
-        request_id: &str,
     ) {
-        let Some(ref client) = self.billing_client else {
-            return;
-        };
-
-        let Some(ref identity) = context.billing_identity else {
-            return;
-        };
-
-        if identity.mode != synapse_core::BillingMode::Managed {
-            return;
-        }
-
-        if actual_cost <= 0.0 {
-            return;
-        }
-
-        let charge = synapse_billing::SpendCharge {
-            amount_usd: actual_cost,
-            description: format!("{provider_name}/{model_id}"),
-            idempotency_key: request_id.to_owned(),
-            reference_type: "embedding".to_owned(),
-        };
-
-        if let Err(e) = client
-            .settle_spend(&identity.app_id, &identity.entity_type, &identity.entity_id, &charge)
-            .await
-        {
-            tracing::warn!(
-                error = %e,
-                entity_id = %identity.entity_id,
-                cost = actual_cost,
-                "failed to charge usage after embedding"
-            );
+        if let Some(reservation) = held {
+            reservation
+                .settle(actual_cost.max(0.0), &format!("{provider_name}/{model_id}"))
+                .await;
         }
     }
 }
 
-/// Upstream cost per embedded token (~$0.02/1M tokens, text-embedding-3-small)
+/// Upstream price per million tokens of a managed request (`None` when the
+/// request is not managed, so nothing is charged)
+///
+/// # Errors
+///
+/// Returns `ModelNotPriced` for a managed request whose model has no
+/// published price: serving it on Omni's key would bill nothing
 #[cfg(feature = "billing")]
-const EMBEDDING_USD_PER_TOKEN: f64 = 0.000_000_02;
+fn managed_embedding_price(
+    context: &RequestContext,
+    vendor: &str,
+    provider_name: &str,
+    model: &str,
+) -> crate::error::Result<Option<f64>> {
+    let managed = context
+        .billing_identity
+        .as_ref()
+        .is_some_and(|identity| identity.mode == synapse_core::BillingMode::Managed);
+    if !managed {
+        return Ok(None);
+    }
+
+    let bare = bare_model(model);
+    crate::pricing::embedding_price_per_mtok(vendor, bare)
+        .map(Some)
+        .ok_or_else(|| EmbeddingsError::ModelNotPriced {
+            model: format!("{provider_name}/{bare}"),
+        })
+}
 
 /// Model id without its "provider/" prefix
 #[cfg(feature = "billing")]
@@ -347,7 +332,6 @@ impl<'a> EmbeddingsServerBuilder<'a> {
             #[cfg(feature = "billing")]
             billing_client: None,
             #[cfg(feature = "billing")]
-            billing_fail_mode: SpendFailModes::default(),
             #[cfg(feature = "billing")]
             margins: synapse_core::MarginPolicy::default(),
         })
@@ -389,7 +373,6 @@ mod key_tests {
             #[cfg(feature = "billing")]
             billing_client: None,
             #[cfg(feature = "billing")]
-            billing_fail_mode: synapse_config::SpendFailModes::default(),
             #[cfg(feature = "billing")]
             margins: synapse_core::MarginPolicy::default(),
         }
@@ -537,7 +520,6 @@ mod spend_tests {
 
     use secrecy::SecretString;
     use synapse_billing::{AetherClient, SpendPolicy};
-    use synapse_config::FailMode;
     use synapse_core::{BillingIdentity, BillingMode, MarginPolicy, RequestContext};
     use wiremock::matchers::{method, path, path_regex, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -566,7 +548,6 @@ mod spend_tests {
             ))],
             usage_recorder: None,
             billing_client: Some(client),
-            billing_fail_mode: synapse_config::SpendFailModes::uniform(FailMode::Degraded),
             margins: MarginPolicy::default(),
         }
     }
@@ -686,7 +667,7 @@ mod spend_tests {
             .mount(&aether)
             .await;
         // Free grants in the wallet must not make it spendable
-        Mock::given(path_regex(r"^/credits/.+/(check|deduct)$"))
+        Mock::given(path_regex(r"^/credits/.+/(check|deduct|holds|holds/settle)$"))
             .respond_with(ResponseTemplate::new(200))
             .expect(0)
             .mount(&aether)
@@ -708,5 +689,96 @@ mod spend_tests {
         assert_eq!(err.status_code(), axum::http::StatusCode::PAYMENT_REQUIRED);
         assert_eq!(err.error_type(), "payment_required");
         assert_eq!(err.client_message(), synapse_core::PAYMENT_REQUIRED_MESSAGE);
+    }
+
+    fn wallet_context(mode: BillingMode) -> RequestContext {
+        let mut ctx = myfi_context();
+        if let Some(identity) = ctx.billing_identity.as_mut() {
+            "facet".clone_into(&mut identity.app_id);
+            "user".clone_into(&mut identity.entity_type);
+            "usr_1".clone_into(&mut identity.entity_id);
+            identity.mode = mode;
+        }
+        ctx
+    }
+
+    fn model_request(model: &str) -> EmbeddingRequest {
+        serde_json::from_value(serde_json::json!({ "input": "hello", "model": model })).unwrap()
+    }
+
+    // 1M tokens of text-embedding-3-large at $0.13/1M is $0.13 upstream,
+    // $0.26 at the 2.0 default product margin
+    #[tokio::test]
+    async fn each_model_is_charged_its_own_published_price() {
+        let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+        mount_provider(&provider, 1).await;
+        Mock::given(method("POST"))
+            .and(path("/credits/facet/user/usr_1/holds"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 10.0 })),
+            )
+            .expect(1)
+            .mount(&aether)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/credits/facet/user/usr_1/holds/settle"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "amount": 0.26,
+                "referenceType": "embedding"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "success": true })))
+            .expect(1)
+            .mount(&aether)
+            .await;
+
+        server(&provider, &aether)
+            .embed(
+                &model_request("openai/text-embedding-3-large"),
+                &wallet_context(BillingMode::Managed),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_request_for_an_unpriced_model_is_refused_before_billing_or_the_provider() {
+        let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+        mount_provider(&provider, 0).await;
+        Mock::given(path_regex(r"^/(credits|usage|entitlements)/"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&aether)
+            .await;
+
+        let err = server(&provider, &aether)
+            .embed(
+                &model_request("openai/nomic-embed-text"),
+                &wallet_context(BillingMode::Managed),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, EmbeddingsError::ModelNotPriced { .. }), "{err:?}");
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.error_type(), "invalid_request_error");
+    }
+
+    #[tokio::test]
+    async fn byok_request_for_an_unpriced_model_is_served_uncharged() {
+        let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+        mount_provider(&provider, 1).await;
+        Mock::given(path_regex(r"^/(credits|usage)/"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&aether)
+            .await;
+        let mut ctx = wallet_context(BillingMode::Byok);
+        ctx.provider_keys
+            .insert("openai".to_owned(), SecretString::from("byok-openai".to_owned()));
+
+        server(&provider, &aether)
+            .embed(&model_request("openai/nomic-embed-text"), &ctx)
+            .await
+            .unwrap();
     }
 }

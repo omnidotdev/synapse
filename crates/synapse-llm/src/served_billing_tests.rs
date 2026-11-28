@@ -8,7 +8,7 @@ use futures_util::StreamExt;
 use secrecy::SecretString;
 use synapse_billing::{AetherClient, MeterKeys, UsageRecorder};
 use synapse_config::{
-    CascadeConfig, CircuitBreakerConfig, EquivalenceGroup, FailMode, FailoverConfig, LlmConfig, LlmProviderConfig,
+    CascadeConfig, CircuitBreakerConfig, EquivalenceGroup, FailoverConfig, LlmConfig, LlmProviderConfig,
     LlmProviderType, ModelConfig, ModelProfileConfig, RoutingStrategy,
 };
 use synapse_core::MarginPolicy;
@@ -16,7 +16,7 @@ use url::Url;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::spend_tests::{BodyApprox, QueryApprox, context, mount_usage_meters, wait_for_request};
+use crate::spend_tests::{BodyApprox, context, mount_usage_meters, wait_for_request};
 use crate::state::LlmState;
 use crate::types::{CompletionRequest, StreamEvent};
 
@@ -124,7 +124,7 @@ async fn llm_state(cheap: &MockServer, pricey: &MockServer, aether: &MockServer,
     )
     .unwrap();
     state.set_usage_recorder(UsageRecorder::new(client.clone(), MeterKeys::default()));
-    state.set_billing_client(client, synapse_config::SpendFailModes::uniform(FailMode::Closed));
+    state.set_billing_client(client);
     state
 }
 
@@ -189,18 +189,18 @@ async fn mount_streamed_completion(server: &MockServer, model: &str) {
 /// The wallet check is priced on the most expensive model the request can
 /// reach, and the deduct on the model that served it
 async fn mount_wallet_for_pricey(aether: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .and(QueryApprox("amount", PRICEY_ESTIMATE_USD))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .and(BodyApprox("amount", PRICEY_ESTIMATE_USD))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .expect(1)
         .named("spend check priced on the pricier reachable model")
         .mount(aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/facet/user/usr_1/deduct"))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
         .and(BodyApprox("amount", PRICEY_ACTUAL_USD))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": 38.0
@@ -280,7 +280,7 @@ async fn streamed_failover_to_a_pricier_model_bills_the_served_model() {
 
     assert_eq!(served, PRICEY);
     assert!(drain(stream).await);
-    wait_for_request(&aether, "/credits/facet/user/usr_1/deduct").await;
+    wait_for_request(&aether, "/credits/facet/user/usr_1/holds/settle").await;
     assert_eq!(metered_model(&aether).await, ("pricey".to_owned(), PRICEY.to_owned()));
 }
 
@@ -359,36 +359,27 @@ async fn cascade_escalation_bills_both_attempts_each_at_its_own_model() {
     mount_streamed_completion(&pricey, PRICEY).await;
     mount_usage_meters(&aether).await;
     mount_smart_routing(&aether).await;
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .and(QueryApprox("amount", CASCADE_ESTIMATE_USD))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .and(BodyApprox("amount", CASCADE_ESTIMATE_USD))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .expect(1)
         .named("spend check covers both cascade attempts")
         .mount(&aether)
         .await;
     // The cheap attempt's upstream cost was incurred even though its answer
-    // was discarded, so it is charged at its own price
+    // was discarded, so it is charged at its own price, together with the
+    // escalation in the request's one settlement
     Mock::given(method("POST"))
-        .and(path("/credits/facet/user/usr_1/deduct"))
-        .and(BodyApprox("amount", CHEAP_ACTUAL_USD))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "success": true, "balance": 46.0
-        })))
-        .expect(1)
-        .named("discarded first attempt charged on the cheap model")
-        .mount(&aether)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/credits/facet/user/usr_1/deduct"))
-        .and(BodyApprox("amount", PRICEY_ACTUAL_USD))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
+        .and(BodyApprox("amount", CHEAP_ACTUAL_USD + PRICEY_ACTUAL_USD))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": 34.0
         })))
         .expect(1)
-        .named("escalated attempt charged on the escalation model")
+        .named("both attempts charged in one settlement, each at its own model")
         .mount(&aether)
         .await;
 
@@ -414,7 +405,7 @@ async fn cascade_escalation_bills_both_attempts_each_at_its_own_model() {
             8.0
         ))
     );
-    wait_for_requests(&aether, "/credits/facet/user/usr_1/deduct", 2).await;
+    wait_for_requests(&aether, "/credits/facet/user/usr_1/holds/settle", 1).await;
     assert_eq!(
         metered_models(&aether, 2).await,
         vec![
@@ -435,15 +426,15 @@ async fn a_failed_escalation_serves_and_bills_the_first_attempt_once() {
     mount_failing(&pricey).await;
     mount_usage_meters(&aether).await;
     mount_smart_routing(&aether).await;
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .mount(&aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/facet/user/usr_1/deduct"))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
         .and(BodyApprox("amount", CHEAP_ACTUAL_USD))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": 46.0
@@ -462,7 +453,7 @@ async fn a_failed_escalation_serves_and_bills_the_first_attempt_once() {
 
     assert_eq!(served, CHEAP);
     assert!(drain(stream).await);
-    wait_for_request(&aether, "/credits/facet/user/usr_1/deduct").await;
+    wait_for_request(&aether, "/credits/facet/user/usr_1/holds/settle").await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(
         metered_models(&aether, 1).await,
@@ -481,17 +472,17 @@ async fn a_primary_success_bills_the_primary_model() {
     mount_usage_meters(&aether).await;
     // Still checked on the pricier reachable model, deducted on the cheap one
     // that served: 1000 in at $1000/Mtok + 500 out at $2000/Mtok, times 2.0
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .and(QueryApprox("amount", PRICEY_ESTIMATE_USD))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .and(BodyApprox("amount", PRICEY_ESTIMATE_USD))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .expect(1)
         .mount(&aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/facet/user/usr_1/deduct"))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
         .and(BodyApprox("amount", 4.0))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": 46.0
@@ -525,15 +516,15 @@ async fn a_managed_request_never_fails_over_to_an_unpriced_model() {
         .expect(0)
         .mount(&pricey)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .mount(&aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/facet/user/usr_1/deduct"))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
         .respond_with(ResponseTemplate::new(200))
         .expect(0)
         .mount(&aether)

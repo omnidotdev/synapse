@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use secrecy::SecretString;
 use synapse_billing::{AetherClient, MeterKeys, UsageRecorder};
 use synapse_config::{
-    CircuitBreakerConfig, EquivalenceGroup, FailMode, FailoverConfig, LlmConfig, LlmProviderConfig, LlmProviderType,
-    ModelConfig, ModelProfileConfig, ProductModelPolicyConfig, RoutingStrategy,
+    CircuitBreakerConfig, EquivalenceGroup, FailoverConfig, LlmConfig, LlmProviderConfig, LlmProviderType, ModelConfig,
+    ModelProfileConfig, ProductModelPolicyConfig, RoutingStrategy,
 };
 use synapse_core::{HttpError, MarginPolicy};
 use url::Url;
@@ -20,7 +20,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::error::LlmError;
 use crate::policy::ProductPolicies;
-use crate::spend_tests::{BodyApprox, QueryApprox, context, mount_usage_meters, wait_for_request};
+use crate::spend_tests::{BodyApprox, context, mount_usage_meters, wait_for_request};
 use crate::state::{CreditsPerMtok, LlmState};
 use crate::types::CompletionRequest;
 
@@ -153,7 +153,7 @@ async fn llm_state_with(servers: &Servers, free_model: Option<&str>, gated: bool
     } else {
         client
     };
-    state.set_billing_client(client, synapse_config::SpendFailModes::uniform(FailMode::Closed));
+    state.set_billing_client(client);
     state
 }
 
@@ -215,18 +215,18 @@ async fn mount_smart_routing(aether: &MockServer, entitled: bool) {
 /// $1000/Mtok plus 1000 (`max_tokens`) out at $2000/Mtok is $3 upstream, $6
 /// retail; the actual 500 out is $2 upstream, $4 retail
 async fn mount_wallet_for_cheap(aether: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path("/credits/keystone/organization/org_1/check"))
-        .and(QueryApprox("amount", 6.0))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/keystone/organization/org_1/holds"))
+        .and(BodyApprox("amount", 6.0))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .expect(1)
         .named("spend check priced on the product default")
         .mount(aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/keystone/organization/org_1/deduct"))
+        .and(path("/credits/keystone/organization/org_1/holds/settle"))
         .and(BodyApprox("amount", 4.0))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": 46.0
@@ -238,15 +238,15 @@ async fn mount_wallet_for_cheap(aether: &MockServer) {
 }
 
 async fn mount_funded_wallet(aether: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path("/credits/keystone/organization/org_1/check"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/keystone/organization/org_1/holds"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .mount(aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/keystone/organization/org_1/deduct"))
+        .and(path("/credits/keystone/organization/org_1/holds/settle"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": 38.0
         })))
@@ -390,17 +390,17 @@ async fn failover_skips_a_model_outside_the_policy_and_bills_the_one_served() {
     mount_usage_meters(&servers.aether).await;
     // Checked on the pricey alternative (the most expensive reachable model,
     // the other model is not reachable): $9 upstream, $18 retail
-    Mock::given(method("GET"))
-        .and(path("/credits/keystone/organization/org_1/check"))
-        .and(QueryApprox("amount", 18.0))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/keystone/organization/org_1/holds"))
+        .and(BodyApprox("amount", 18.0))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .expect(1)
         .mount(&servers.aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/keystone/organization/org_1/deduct"))
+        .and(path("/credits/keystone/organization/org_1/holds/settle"))
         .and(BodyApprox("amount", 12.0))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": 38.0
@@ -448,15 +448,15 @@ async fn the_gateway_own_keys_are_not_restricted() {
     let servers = Servers::start().await;
     mount_completion(&servers.other, OTHER, 1).await;
     mount_usage_meters(&servers.aether).await;
-    Mock::given(method("GET"))
-        .and(path("/credits/synapse/user/usr_1/check"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/synapse/user/usr_1/holds"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .mount(&servers.aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/synapse/user/usr_1/deduct"))
+        .and(path("/credits/synapse/user/usr_1/holds/settle"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": 49.0
         })))

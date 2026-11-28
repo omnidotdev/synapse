@@ -16,13 +16,13 @@ pub mod convert;
 mod cost_report_tests;
 pub mod discovery;
 pub mod error;
-#[cfg(feature = "billing")]
 mod estimate;
 #[cfg(feature = "http")]
 pub mod handler;
 pub mod health;
 #[cfg(test)]
 mod key_tests;
+mod meter;
 #[cfg(all(test, feature = "billing", feature = "http"))]
 mod paying_customer_tests;
 pub mod policy;
@@ -36,6 +36,10 @@ mod served_billing_tests;
 #[cfg(all(test, feature = "billing"))]
 mod spend_tests;
 pub mod state;
+#[cfg(all(test, feature = "billing"))]
+mod stream_billing_tests;
+#[cfg(feature = "billing")]
+mod tab;
 #[cfg(all(test, feature = "billing"))]
 mod thinking_tests;
 pub mod types;

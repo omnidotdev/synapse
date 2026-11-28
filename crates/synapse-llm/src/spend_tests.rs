@@ -9,9 +9,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use secrecy::SecretString;
 use synapse_billing::{AetherClient, MeterKeys, SpendPolicy, UsageRecorder};
-use synapse_config::{
-    FailMode, LlmConfig, LlmProviderConfig, LlmProviderType, ModelConfig, ModelProfileConfig, SpendFailModes,
-};
+use synapse_config::{LlmConfig, LlmProviderConfig, LlmProviderType, ModelConfig, ModelProfileConfig};
 use synapse_core::{BillingIdentity, BillingMode, MarginPolicy, RequestContext};
 use url::Url;
 use wiremock::matchers::{method, path, path_regex};
@@ -57,12 +55,8 @@ impl Match for BodyApprox {
     }
 }
 
-/// State whose spend check follows `fail_mode` wherever spend is charged
-pub async fn llm_state(provider: &MockServer, aether: &MockServer, fail_mode: FailMode) -> LlmState {
-    llm_state_with(provider, aether, SpendFailModes::uniform(fail_mode)).await
-}
-
-pub async fn llm_state_with(provider: &MockServer, aether: &MockServer, fail_modes: SpendFailModes) -> LlmState {
+/// State that reserves managed spend in the mocked Aether
+pub async fn llm_state(provider: &MockServer, aether: &MockServer) -> LlmState {
     let mut config = LlmConfig::default();
     config.providers.insert(
         "mock".to_owned(),
@@ -107,7 +101,7 @@ pub async fn llm_state_with(provider: &MockServer, aether: &MockServer, fail_mod
         "ai_credits".to_owned(),
     )])));
     state.set_usage_recorder(UsageRecorder::new(client.clone(), MeterKeys::default()));
-    state.set_billing_client(client, fail_modes);
+    state.set_billing_client(client);
     state
 }
 
@@ -243,7 +237,7 @@ async fn allowance_product_is_checked_and_charged_in_credits_never_the_wallet() 
     mount_allowance_record(&aether, 1).await;
     mount_usage_meters(&aether).await;
 
-    let state = llm_state(&provider, &aether, FailMode::Degraded).await;
+    let state = llm_state(&provider, &aether).await;
 
     let response = state
         .complete(request(false), context("myfi", "organization", "org_1"))
@@ -263,7 +257,7 @@ async fn exhausted_allowance_is_refused_with_402_before_the_provider_is_called()
     mount_allowance_check(&aether, false).await;
     mount_allowance_record(&aether, 0).await;
 
-    let state = llm_state(&provider, &aether, FailMode::Degraded).await;
+    let state = llm_state(&provider, &aether).await;
 
     let err = state
         .complete(request(false), context("myfi", "organization", "org_1"))
@@ -287,7 +281,7 @@ async fn streamed_allowance_usage_is_charged_in_credits_never_the_wallet() {
     mount_allowance_record(&aether, 1).await;
     mount_usage_meters(&aether).await;
 
-    let state = llm_state(&provider, &aether, FailMode::Degraded).await;
+    let state = llm_state(&provider, &aether).await;
 
     let (_, mut stream) = state
         .complete_stream(request(true), context("myfi", "organization", "org_1"))
@@ -309,7 +303,7 @@ async fn streamed_exhausted_allowance_is_refused_before_streaming() {
     forbid_wallet(&aether).await;
     mount_allowance_check(&aether, false).await;
 
-    let state = llm_state(&provider, &aether, FailMode::Degraded).await;
+    let state = llm_state(&provider, &aether).await;
 
     let result = state
         .complete_stream(request(true), context("myfi", "organization", "org_1"))
@@ -319,35 +313,25 @@ async fn streamed_exhausted_allowance_is_refused_before_streaming() {
 }
 
 #[tokio::test]
-async fn an_unreachable_allowance_check_follows_the_fail_mode() {
-    for (fail_mode, served) in [
-        (FailMode::Degraded, true),
-        (FailMode::Open, true),
-        (FailMode::Closed, false),
-    ] {
-        let (provider, aether) = (MockServer::start().await, MockServer::start().await);
-        mount_completion(&provider, u64::from(served)).await;
-        forbid_wallet(&aether).await;
-        mount_usage_meters(&aether).await;
-        Mock::given(method("GET"))
-            .and(path("/usage/myfi/organization/org_1/ai_credits/check"))
-            .respond_with(ResponseTemplate::new(503))
-            .mount(&aether)
-            .await;
-        mount_allowance_record(&aether, u64::from(served)).await;
+async fn an_unreachable_allowance_check_fails_closed() {
+    // An included allowance is Omni-paid AI too, so without its check the
+    // request is refused rather than served unmetered
+    let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+    mount_completion(&provider, 0).await;
+    forbid_wallet(&aether).await;
+    Mock::given(method("GET"))
+        .and(path("/usage/myfi/organization/org_1/ai_credits/check"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&aether)
+        .await;
 
-        let state = llm_state(&provider, &aether, fail_mode.clone()).await;
+    let state = llm_state(&provider, &aether).await;
 
-        let result = state
-            .complete(request(false), context("myfi", "organization", "org_1"))
-            .await;
+    let result = state
+        .complete(request(false), context("myfi", "organization", "org_1"))
+        .await;
 
-        if served {
-            assert!(result.is_ok(), "{fail_mode:?} must serve like the wallet path");
-        } else {
-            assert!(matches!(result, Err(LlmError::BillingUnavailable)));
-        }
-    }
+    assert!(matches!(result, Err(LlmError::BillingUnavailable)));
 }
 
 #[tokio::test]
@@ -361,17 +345,17 @@ async fn wallet_product_is_unchanged() {
         .named("a credit product must not use an allowance meter")
         .mount(&aether)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .and(QueryApprox("amount", ESTIMATED_CREDITS / 100.0))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .and(BodyApprox("amount", ESTIMATED_CREDITS / 100.0))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .expect(1)
         .mount(&aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/facet/user/usr_1/deduct"))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
         .and(BodyApprox("amount", ACTUAL_USD))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": 46.0
@@ -380,7 +364,7 @@ async fn wallet_product_is_unchanged() {
         .mount(&aether)
         .await;
 
-    let state = llm_state(&provider, &aether, FailMode::Degraded).await;
+    let state = llm_state(&provider, &aether).await;
 
     state
         .complete(request(false), context("facet", "user", "usr_1"))
@@ -392,16 +376,18 @@ async fn wallet_product_is_unchanged() {
 async fn wallet_product_short_on_credits_is_still_insufficient_credits() {
     let (provider, aether) = (MockServer::start().await, MockServer::start().await);
     mount_completion(&provider, 0).await;
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": false, "balance": 0.5
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .respond_with(
+            ResponseTemplate::new(402).set_body_json(
+                serde_json::json!({ "error": "Insufficient credits", "balance": 0.5, "available": 0.5 }),
+            ),
+        )
         .expect(1)
         .mount(&aether)
         .await;
 
-    let state = llm_state(&provider, &aether, FailMode::Degraded).await;
+    let state = llm_state(&provider, &aether).await;
 
     let err = state
         .complete(request(false), context("facet", "user", "usr_1"))
@@ -411,18 +397,9 @@ async fn wallet_product_short_on_credits_is_still_insufficient_credits() {
     assert!(matches!(err, LlmError::InsufficientCredits { .. }));
 }
 
-/// Production's posture: a degraded general fail mode with the wallet failing
-/// closed (the `wallet_fail_mode` default)
-const fn prod_fail_modes() -> SpendFailModes {
-    SpendFailModes {
-        default: FailMode::Degraded,
-        wallet: FailMode::Closed,
-    }
-}
-
 async fn mount_unreachable_wallet_check(aether: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
         .respond_with(ResponseTemplate::new(503))
         .mount(aether)
         .await;
@@ -437,13 +414,13 @@ async fn an_unreachable_wallet_check_fails_closed_with_503_not_402() {
     mount_completion(&provider, 0).await;
     mount_unreachable_wallet_check(&aether).await;
     Mock::given(method("POST"))
-        .and(path_regex(r"^/credits/.*/deduct$"))
+        .and(path_regex(r"^/credits/.*/holds/settle$"))
         .respond_with(ResponseTemplate::new(200))
         .expect(0)
         .mount(&aether)
         .await;
 
-    let state = llm_state_with(&provider, &aether, prod_fail_modes()).await;
+    let state = llm_state(&provider, &aether).await;
 
     let err = state
         .complete(request(false), context("facet", "user", "usr_1"))
@@ -464,7 +441,7 @@ async fn an_unreachable_wallet_check_fails_closed_for_streams() {
     mount_completion(&provider, 0).await;
     mount_unreachable_wallet_check(&aether).await;
 
-    let state = llm_state_with(&provider, &aether, prod_fail_modes()).await;
+    let state = llm_state(&provider, &aether).await;
 
     let result = state
         .complete_stream(request(true), context("facet", "user", "usr_1"))
@@ -478,13 +455,13 @@ async fn the_default_products_own_wallet_also_fails_closed() {
     // Direct Synapse managed keys bill the gateway's own app's wallet
     let (provider, aether) = (MockServer::start().await, MockServer::start().await);
     mount_completion(&provider, 0).await;
-    Mock::given(method("GET"))
-        .and(path("/credits/synapse/user/usr_1/check"))
+    Mock::given(method("POST"))
+        .and(path("/credits/synapse/user/usr_1/holds"))
         .respond_with(ResponseTemplate::new(503))
         .mount(&aether)
         .await;
 
-    let state = llm_state_with(&provider, &aether, prod_fail_modes()).await;
+    let state = llm_state(&provider, &aether).await;
 
     let err = state
         .complete(request(false), context("synapse", "user", "usr_1"))
@@ -492,29 +469,6 @@ async fn the_default_products_own_wallet_also_fails_closed() {
         .unwrap_err();
 
     assert!(matches!(err, LlmError::BillingUnavailable));
-}
-
-#[tokio::test]
-async fn an_unreachable_allowance_check_keeps_the_general_fail_mode() {
-    // Allowance products are not wallet-billed, so production's degraded mode
-    // still serves them during an outage, exactly as before
-    let (provider, aether) = (MockServer::start().await, MockServer::start().await);
-    mount_completion(&provider, 1).await;
-    forbid_wallet(&aether).await;
-    mount_usage_meters(&aether).await;
-    Mock::given(method("GET"))
-        .and(path("/usage/myfi/organization/org_1/ai_credits/check"))
-        .respond_with(ResponseTemplate::new(503))
-        .mount(&aether)
-        .await;
-    mount_allowance_record(&aether, 1).await;
-
-    let state = llm_state_with(&provider, &aether, prod_fail_modes()).await;
-
-    state
-        .complete(request(false), context("myfi", "organization", "org_1"))
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -529,7 +483,7 @@ async fn byok_requests_never_reach_the_spend_check() {
         .mount(&aether)
         .await;
 
-    let state = llm_state_with(&provider, &aether, prod_fail_modes()).await;
+    let state = llm_state(&provider, &aether).await;
     let mut ctx = context("facet", "user", "usr_1");
     if let Some(identity) = ctx.billing_identity.as_mut() {
         identity.mode = BillingMode::Byok;
@@ -541,44 +495,19 @@ async fn byok_requests_never_reach_the_spend_check() {
 }
 
 #[tokio::test]
-async fn a_relaxed_wallet_fail_mode_serves_through_an_outage() {
-    // The wallet posture is a config choice: set to degraded, the old
-    // availability-first behavior returns
-    let (provider, aether) = (MockServer::start().await, MockServer::start().await);
-    mount_completion(&provider, 1).await;
-    mount_usage_meters(&aether).await;
-    mount_unreachable_wallet_check(&aether).await;
-    Mock::given(method("POST"))
-        .and(path("/credits/facet/user/usr_1/deduct"))
-        .respond_with(ResponseTemplate::new(503))
-        .mount(&aether)
-        .await;
-
-    let state = llm_state_with(&provider, &aether, SpendFailModes::uniform(FailMode::Degraded)).await;
-
-    state
-        .complete(request(false), context("facet", "user", "usr_1"))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
 async fn post_usage_wallet_debits_are_settlements() {
     let (provider, aether) = (MockServer::start().await, MockServer::start().await);
     mount_completion(&provider, 1).await;
     mount_usage_meters(&aether).await;
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .mount(&aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/facet/user/usr_1/deduct"))
-        .and(wiremock::matchers::body_partial_json(
-            serde_json::json!({ "settle": true }),
-        ))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
         .and(BodyApprox("amount", ACTUAL_USD))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": -1.0
@@ -588,7 +517,7 @@ async fn post_usage_wallet_debits_are_settlements() {
         .mount(&aether)
         .await;
 
-    let state = llm_state_with(&provider, &aether, prod_fail_modes()).await;
+    let state = llm_state(&provider, &aether).await;
 
     state
         .complete(request(false), context("facet", "user", "usr_1"))
@@ -603,21 +532,21 @@ async fn a_rejected_settlement_debit_never_fails_the_served_request_or_retries()
     let (provider, aether) = (MockServer::start().await, MockServer::start().await);
     mount_completion(&provider, 1).await;
     mount_usage_meters(&aether).await;
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .mount(&aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/facet/user/usr_1/deduct"))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
         .respond_with(ResponseTemplate::new(422).set_body_string("unknown property settle"))
         .expect(1)
         .mount(&aether)
         .await;
 
-    let state = llm_state_with(&provider, &aether, prod_fail_modes()).await;
+    let state = llm_state(&provider, &aether).await;
 
     let response = state
         .complete(request(false), context("facet", "user", "usr_1"))
@@ -655,18 +584,20 @@ async fn a_vision_request_is_estimated_with_its_image_tokens() {
 
     let (provider, aether) = (MockServer::start().await, MockServer::start().await);
     mount_completion(&provider, 0).await;
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .and(QueryApprox("amount", 8.798))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": false, "balance": 5.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .and(BodyApprox("amount", 8.798))
+        .respond_with(
+            ResponseTemplate::new(402).set_body_json(
+                serde_json::json!({ "error": "Insufficient credits", "balance": 5.0, "available": 5.0 }),
+            ),
+        )
         .expect(1)
         .named("credit check priced with the image tokens")
         .mount(&aether)
         .await;
 
-    let state = llm_state_with(&provider, &aether, prod_fail_modes()).await;
+    let state = llm_state(&provider, &aether).await;
 
     let err = state
         .complete(vision_request, context("facet", "user", "usr_1"))
@@ -674,4 +605,143 @@ async fn a_vision_request_is_estimated_with_its_image_tokens() {
         .unwrap_err();
 
     assert!(matches!(err, LlmError::InsufficientCredits { .. }));
+}
+
+#[tokio::test]
+async fn concurrent_requests_cannot_spend_past_the_balance() {
+    // Aether places a hold only while the spendable balance covers it, so a
+    // balance worth two requests admits two of five concurrent requests and
+    // refuses the rest before the provider is ever called
+    let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+    mount_completion(&provider, 2).await;
+    mount_usage_meters(&aether).await;
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held" })))
+        .up_to_n_times(2)
+        .mount(&aether)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .respond_with(ResponseTemplate::new(402).set_body_json(serde_json::json!({
+            "error": "Insufficient credits", "balance": 12.0, "available": 0.0
+        })))
+        .mount(&aether)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "settled" })))
+        .expect(2)
+        .mount(&aether)
+        .await;
+
+    let state = llm_state(&provider, &aether).await;
+    let results = futures_util::future::join_all(
+        (0..5).map(|_| state.complete(request(false), context("facet", "user", "usr_1"))),
+    )
+    .await;
+
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 2);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(LlmError::InsufficientCredits { .. })))
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn a_settlement_reuses_the_hold_key() {
+    let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+    mount_completion(&provider, 1).await;
+    mount_usage_meters(&aether).await;
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held" })))
+        .mount(&aether)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "settled" })))
+        .mount(&aether)
+        .await;
+
+    let state = llm_state(&provider, &aether).await;
+    state
+        .complete(request(false), context("facet", "user", "usr_1"))
+        .await
+        .unwrap();
+
+    let key_of = |suffix: &str, requests: &[Request]| {
+        requests
+            .iter()
+            .find(|r| r.url.path().ends_with(suffix))
+            .and_then(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+            .and_then(|body| body["holdKey"].as_str().map(str::to_owned))
+    };
+    let received = aether.received_requests().await.unwrap();
+    let held = key_of("/holds", &received).expect("a hold was placed");
+    assert_eq!(key_of("/holds/settle", &received), Some(held));
+}
+
+#[tokio::test]
+async fn a_request_the_provider_fails_releases_its_hold_uncharged() {
+    let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error": { "message": "bad request", "type": "invalid_request_error" }
+        })))
+        .mount(&provider)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held" })))
+        .mount(&aether)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds/release"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "released" })))
+        .mount(&aether)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .named("an unserved request is never charged")
+        .mount(&aether)
+        .await;
+
+    let state = llm_state(&provider, &aether).await;
+    let result = state.complete(request(false), context("facet", "user", "usr_1")).await;
+
+    assert!(result.is_err());
+    wait_for_request(&aether, "/credits/facet/user/usr_1/holds/release").await;
+}
+
+#[tokio::test]
+async fn an_unpriced_model_is_refused_before_any_hold_or_provider_call() {
+    let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+    mount_completion(&provider, 0).await;
+    Mock::given(path_regex(r"^/credits/"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .named("an unpriced model never reaches billing")
+        .mount(&aether)
+        .await;
+
+    let state = llm_state(&provider, &aether).await;
+    let mut unpriced = request(false);
+    unpriced.model = "mock/unpriced-model".to_owned();
+
+    let err = state
+        .complete(unpriced, context("facet", "user", "usr_1"))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        err,
+        LlmError::ModelNotPriced { .. } | LlmError::ModelNotFound { .. }
+    ));
 }

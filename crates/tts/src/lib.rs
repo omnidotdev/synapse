@@ -2,6 +2,8 @@
 
 mod error;
 mod http_client;
+#[cfg(feature = "billing")]
+mod pricing;
 mod provider;
 mod request;
 mod server;

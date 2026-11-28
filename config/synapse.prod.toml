@@ -11,6 +11,8 @@ enabled = true
 path = "/health"
 
 [server.rate_limit]
+max_concurrent_per_entity = 8
+
 [server.rate_limit.storage]
 type = "cache"
 url = "{{ env.VALKEY_URL }}"
@@ -21,6 +23,15 @@ window = "1m"
 
 [server.rate_limit.per_ip]
 requests = 120
+window = "1m"
+
+# Products call the gateway from their own servers, so many users share one
+# IP: an authenticated request is limited per billing identity (product,
+# entity) instead of per IP, and may have at most max_concurrent_per_entity
+# requests in flight per replica. Unauthenticated requests keep the per-IP
+# limit, and the global limit caps everything
+[server.rate_limit.per_entity]
+requests = 60
 window = "1m"
 
 [server.cors]
@@ -261,6 +272,8 @@ recovery_seconds = 30
 # ------------------------------------
 # Embeddings
 # ------------------------------------
+# Managed requests are priced per model in crates/synapse-embeddings
+# (src/pricing.rs); a managed request for an unpriced model is refused
 
 [embeddings.providers.openai]
 type = "openai"
@@ -269,6 +282,8 @@ api_key = "{{ env.OPENAI_API_KEY }}"
 # ------------------------------------
 # Image Generation
 # ------------------------------------
+# Managed requests are priced per model in crates/synapse-imagegen
+# (src/pricing.rs); a managed request for an unpriced model is refused
 
 [imagegen.providers.openai]
 type = "openai"
@@ -277,6 +292,9 @@ api_key = "{{ env.OPENAI_API_KEY }}"
 # ------------------------------------
 # Speech-to-Text
 # ------------------------------------
+# Managed requests are charged on the duration or tokens the provider
+# reports, priced per model in crates/stt (src/pricing.rs); a managed request
+# for an unpriced model (any Deepgram model) is refused
 
 [stt.providers.whisper]
 type = "whisper"
@@ -285,6 +303,9 @@ api_key = "{{ env.OPENAI_API_KEY }}"
 # ------------------------------------
 # Text-to-Speech
 # ------------------------------------
+# Managed requests are priced per character and model in crates/tts
+# (src/pricing.rs); a managed request for an unpriced model (any ElevenLabs
+# model) is refused
 
 [tts.providers.openai]
 type = "openai_tts"
@@ -294,16 +315,38 @@ api_key = "{{ env.OPENAI_API_KEY }}"
 # MCP Tool Servers
 # ------------------------------------
 
-[mcp.servers.brave_search.type]
-transport = "stdio"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-brave-search"]
-env = { BRAVE_API_KEY = "{{ env.BRAVE_API_KEY | default("") }}" }
+# Tool access is deny by default: a server's tools are callable only when
+# listed in its `access.allow`. No server is enabled in production.
+#
+# Brave Search would run on Omni's own API key, so it must carry a price: each
+# call is then reserved against a managed billing identity (a paying customer,
+# see wallet_requires_paying_customer) and settled at price_per_call_usd as a
+# `tool_call`; BYOK, free, and anonymous callers are refused with 402. It stays
+# off until an API key is provisioned, since every call would fail
+#
+# [mcp.servers.brave_search]
+# price_per_call_usd = 0.01
+# access = { allow = ["brave_web_search", "brave_local_search"] }
+#
+# [mcp.servers.brave_search.type]
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-brave-search"]
+# env = { BRAVE_API_KEY = "{{ env.BRAVE_API_KEY }}" }
 
-[mcp.servers.fetch.type]
-transport = "stdio"
-command = "uvx"
-args = ["mcp-server-fetch"]
+# The fetch server is disabled in production: it fetches any URL a caller
+# names from inside the cluster, and follows redirects and re-resolves hosts
+# itself, so a gateway-side URL check cannot fully stop it reaching internal
+# services or cloud metadata. Re-enable only from an egress-restricted
+# sandbox, and keep block_private_urls on
+#
+# [mcp.servers.fetch]
+# block_private_urls = true
+#
+# [mcp.servers.fetch.type]
+# transport = "stdio"
+# command = "uvx"
+# args = ["mcp-server-fetch"]
 
 # ------------------------------------
 # API Key Authentication
@@ -327,17 +370,13 @@ billing_url = "{{ env.BILLING_BASE_URL | default("https://api.billing.omni.dev")
 service_api_key = "{{ env.BILLING_SERVICE_API_KEY }}"
 app_id = "synapse"
 mode = "hybrid"
-# Degraded: during an Aether outage keep serving but under an emergency token
-# ceiling, so availability holds without the outage becoming unmetered spend.
-# Governs the entitlement gate for every request and the spend check of
-# included allowance products (myfi, backfeed). BYOK has no spend check
+# Degraded: during an Aether outage the entitlement gate keeps serving BYOK
+# requests under an emergency token ceiling. It never governs managed spend:
+# every managed request (Omni's provider keys) is served only once its
+# estimated cost is reserved in Aether (a credit hold, or an included
+# allowance check for myfi and backfeed), so with Aether unreachable it is
+# refused with 503 billing_unavailable_error instead of being served unbilled
 fail_mode = "degraded"
-# Managed requests billed to the pooled credit wallet (every product-scoped
-# key outside included_allowance_products, e.g. facet, keystone, beacon,
-# creator, plus Synapse's own managed keys) fail closed: with Aether
-# unreachable their balance cannot be checked, so they are refused with 503
-# billing_unavailable_error instead of being served unbilled
-wallet_fail_mode = "closed"
 # Managed AI on the pooled credit wallet is for paying customers only. A free
 # account costs nothing to create and the wallet holds the free credit grants
 # of every product, so free grants alone would be farmed. A wallet-billed
@@ -345,7 +384,7 @@ wallet_fail_mode = "closed"
 # unless the entity's tier in the product is paid (not "free"; Omni platform
 # orgs resolve to "team") or Aether funding reports it has bought credits.
 # Included allowance products and BYOK are not gated. An Aether outage during
-# the check follows wallet_fail_mode (closed: 503)
+# the check refuses the request with 503
 wallet_requires_paying_customer = true
 
 # Modality feature keys (defaults match Aether seed values)

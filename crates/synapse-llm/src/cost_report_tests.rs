@@ -5,7 +5,6 @@
 use axum::body::Body;
 use futures_util::StreamExt;
 use secrecy::SecretString;
-use synapse_config::FailMode;
 use synapse_core::{BillingMode, RequestContext};
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
@@ -22,15 +21,15 @@ use crate::types::{RequestCost, StreamEvent};
 const UPSTREAM_USD: f64 = 2.0;
 
 async fn mount_wallet(aether: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 50.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 50.0 })),
+        )
         .mount(aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/facet/user/usr_1/deduct"))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": 46.0
         })))
@@ -80,7 +79,7 @@ async fn a_completion_reports_its_retail_and_upstream_cost() {
     mount_wallet(&aether).await;
     mount_usage_meters(&aether).await;
 
-    let response = llm_state(&provider, &aether, FailMode::Closed)
+    let response = llm_state(&provider, &aether)
         .await
         .complete(request(false), context("facet", "user", "usr_1"))
         .await
@@ -98,8 +97,8 @@ async fn a_non_streamed_response_carries_cost_headers_and_body_cost() {
     mount_completion(&provider, 1).await;
     mount_wallet(&aether).await;
     mount_usage_meters(&aether).await;
-    let router = llm_router(llm_state(&provider, &aether, FailMode::Closed).await)
-        .layer(axum::Extension(context("facet", "user", "usr_1")));
+    let router =
+        llm_router(llm_state(&provider, &aether).await).layer(axum::Extension(context("facet", "user", "usr_1")));
 
     let response = router
         .oneshot(post("/v1/chat/completions", &chat(false)))
@@ -123,8 +122,8 @@ async fn a_streamed_response_reports_cost_on_its_final_usage() {
     mount_streamed_completion(&provider).await;
     mount_wallet(&aether).await;
     mount_usage_meters(&aether).await;
-    let router = llm_router(llm_state(&provider, &aether, FailMode::Closed).await)
-        .layer(axum::Extension(context("facet", "user", "usr_1")));
+    let router =
+        llm_router(llm_state(&provider, &aether).await).layer(axum::Extension(context("facet", "user", "usr_1")));
 
     let response = router.oneshot(post("/v1/chat/completions", &chat(true))).await.unwrap();
     let sse = body_text(response).await;
@@ -145,8 +144,8 @@ async fn an_anthropic_stream_reports_cost_on_message_delta_usage() {
     mount_streamed_completion(&provider).await;
     mount_wallet(&aether).await;
     mount_usage_meters(&aether).await;
-    let router = llm_router(llm_state(&provider, &aether, FailMode::Closed).await)
-        .layer(axum::Extension(context("facet", "user", "usr_1")));
+    let router =
+        llm_router(llm_state(&provider, &aether).await).layer(axum::Extension(context("facet", "user", "usr_1")));
 
     let body = serde_json::json!({
         "model": format!("mock/{MODEL}"),
@@ -171,8 +170,7 @@ async fn a_byok_request_reports_zero_cost() {
     let (provider, aether) = (MockServer::start().await, MockServer::start().await);
     mount_completion(&provider, 1).await;
     mount_usage_meters(&aether).await;
-    let router =
-        llm_router(llm_state(&provider, &aether, FailMode::Closed).await).layer(axum::Extension(byok_context()));
+    let router = llm_router(llm_state(&provider, &aether).await).layer(axum::Extension(byok_context()));
 
     let response = router
         .oneshot(post("/v1/chat/completions", &chat(false)))
@@ -187,8 +185,7 @@ async fn a_byok_request_reports_zero_cost() {
 async fn an_unbilled_request_reports_no_cost() {
     let (provider, aether) = (MockServer::start().await, MockServer::start().await);
     mount_completion(&provider, 1).await;
-    let router = llm_router(llm_state(&provider, &aether, FailMode::Closed).await)
-        .layer(axum::Extension(RequestContext::empty()));
+    let router = llm_router(llm_state(&provider, &aether).await).layer(axum::Extension(RequestContext::empty()));
 
     let response = router
         .oneshot(post("/v1/chat/completions", &chat(false)))
@@ -205,7 +202,7 @@ async fn a_streamed_state_event_carries_the_cost() {
     mount_wallet(&aether).await;
     mount_usage_meters(&aether).await;
 
-    let (_, mut stream) = llm_state(&provider, &aether, FailMode::Closed)
+    let (_, mut stream) = llm_state(&provider, &aether)
         .await
         .complete_stream(request(true), context("facet", "user", "usr_1"))
         .await
@@ -227,9 +224,9 @@ async fn debit_keys(aether: &MockServer) -> Vec<String> {
         .await
         .unwrap_or_default()
         .iter()
-        .filter(|request| request.url.path().ends_with("/deduct"))
+        .filter(|request| request.url.path().ends_with("/holds/settle"))
         .filter_map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).ok())
-        .filter_map(|body| body["idempotencyKey"].as_str().map(str::to_owned))
+        .filter_map(|body| body["holdKey"].as_str().map(str::to_owned))
         .collect()
 }
 
@@ -240,8 +237,8 @@ async fn a_non_streamed_response_names_its_wallet_debit() {
         mount_completion(&provider, 1).await;
         mount_wallet(&aether).await;
         mount_usage_meters(&aether).await;
-        let router = llm_router(llm_state(&provider, &aether, FailMode::Closed).await)
-            .layer(axum::Extension(context("facet", "user", "usr_1")));
+        let router =
+            llm_router(llm_state(&provider, &aether).await).layer(axum::Extension(context("facet", "user", "usr_1")));
 
         let response = router.oneshot(post(uri, &chat(false))).await.unwrap();
 
@@ -257,8 +254,7 @@ async fn a_byok_request_names_no_charge() {
     let (provider, aether) = (MockServer::start().await, MockServer::start().await);
     mount_completion(&provider, 1).await;
     mount_usage_meters(&aether).await;
-    let router =
-        llm_router(llm_state(&provider, &aether, FailMode::Closed).await).layer(axum::Extension(byok_context()));
+    let router = llm_router(llm_state(&provider, &aether).await).layer(axum::Extension(byok_context()));
 
     let response = router
         .oneshot(post("/v1/chat/completions", &chat(false)))
@@ -274,8 +270,8 @@ async fn a_streamed_response_names_no_charge_in_headers() {
     mount_streamed_completion(&provider).await;
     mount_wallet(&aether).await;
     mount_usage_meters(&aether).await;
-    let router = llm_router(llm_state(&provider, &aether, FailMode::Closed).await)
-        .layer(axum::Extension(context("facet", "user", "usr_1")));
+    let router =
+        llm_router(llm_state(&provider, &aether).await).layer(axum::Extension(context("facet", "user", "usr_1")));
 
     let response = router.oneshot(post("/v1/chat/completions", &chat(true))).await.unwrap();
 
