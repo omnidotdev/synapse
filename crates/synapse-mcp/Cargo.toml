@@ -38,8 +38,12 @@ synapse-ratelimit.workspace = true
 synapse-telemetry.workspace = true
 tantivy.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["process", "time", "macros"] }
+tokio = { workspace = true, features = ["process", "time", "macros", "net"] }
 tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

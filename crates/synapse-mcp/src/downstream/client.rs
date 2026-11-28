@@ -6,6 +6,36 @@ use tokio::sync::Mutex;
 
 use crate::error::McpError;
 
+/// Env vars a stdio MCP server inherits from the gateway: enough to find and
+/// run its runtime, never the gateway's own secrets (provider keys, gateway
+/// secret, billing key). Anything else it needs is set in its `env` config
+const INHERITED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "NPM_CONFIG_CACHE",
+    "UV_CACHE_DIR",
+];
+
+/// Build the command for a stdio MCP server with a cleared environment
+fn stdio_command(config: &StdioConfig) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(&config.command);
+    cmd.args(&config.args);
+    cmd.env_clear();
+    for key in INHERITED_ENV {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    for (k, v) in &config.env {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
 /// Connected MCP downstream client wrapping a running rmcp service
 pub struct McpClient {
     service: Mutex<RunningService<RoleClient, ()>>,
@@ -32,11 +62,7 @@ impl McpClient {
     }
 
     async fn connect_stdio(config: &StdioConfig) -> Result<RunningService<RoleClient, ()>, McpError> {
-        let mut cmd = tokio::process::Command::new(&config.command);
-        cmd.args(&config.args);
-        for (k, v) in &config.env {
-            cmd.env(k, v);
-        }
+        let cmd = stdio_command(config);
 
         let transport =
             TokioChildProcess::new(cmd).map_err(|e| McpError::Transport(format!("failed to spawn process: {e}")))?;
@@ -153,5 +179,50 @@ impl McpClient {
             .await
             .map_err(|e| McpError::Transport(format!("shutdown failed: {e}")))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn stdio_server_gets_only_its_own_env() {
+        let config = StdioConfig {
+            command: "true".to_string(),
+            args: vec![],
+            env: HashMap::from([("BRAVE_API_KEY".to_string(), "k".to_string())]),
+        };
+        let cmd = stdio_command(&config);
+        let keys: Vec<String> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(keys.contains(&"BRAVE_API_KEY".to_string()));
+        for key in &keys {
+            assert!(
+                key == "BRAVE_API_KEY" || INHERITED_ENV.contains(&key.as_str()),
+                "unexpected env var passed to MCP server: {key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_server_does_not_inherit_gateway_secrets() {
+        // Cargo sets CARGO_PKG_NAME for every test process, so it stands in for a secret
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        let config = StdioConfig {
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), "env".to_string()],
+            env: HashMap::new(),
+        };
+        let mut cmd = stdio_command(&config);
+        let output = cmd.output().await.unwrap();
+        let env = String::from_utf8_lossy(&output.stdout);
+        assert!(!env.contains("CARGO_PKG_NAME="), "child inherited the parent env");
     }
 }

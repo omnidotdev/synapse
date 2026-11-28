@@ -89,15 +89,15 @@ async fn mock_aether() -> MockServer {
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "eventId": "e" })))
         .mount(&aether)
         .await;
-    Mock::given(method("GET"))
-        .and(path_regex(r"^/credits/.+/check$"))
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/credits/.+/holds$"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "sufficient": true, "balance": 10.0 })),
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 10.0 })),
         )
         .mount(&aether)
         .await;
     Mock::given(method("POST"))
-        .and(path_regex(r"^/credits/.+/deduct$"))
+        .and(path_regex(r"^/credits/.+/holds/settle$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "success": true })))
         .mount(&aether)
         .await;
@@ -274,7 +274,7 @@ async fn auto_resolves_to_the_product_default_and_bills_it() {
     // Charged to keystone's billing entity, on the default model
     let mut charges = Vec::new();
     for _ in 0..100 {
-        charges = bodies(&aether, "/credits/keystone/organization/org_1/deduct").await;
+        charges = bodies(&aether, "/credits/keystone/organization/org_1/holds/settle").await;
         if !charges.is_empty() {
             break;
         }

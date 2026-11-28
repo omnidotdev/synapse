@@ -112,7 +112,7 @@ impl ImageGenError {
     /// Message that is safe to expose to API consumers
     pub fn client_message(&self) -> String {
         match self {
-            Self::BillingUnavailable => "billing service unavailable".to_string(),
+            Self::BillingUnavailable => synapse_core::BILLING_UNAVAILABLE_MESSAGE.to_string(),
             Self::InternalError(Some(provider_msg)) => provider_msg.clone(),
             Self::InternalError(None) => "Internal server error".to_string(),
             _ => self.to_string(),

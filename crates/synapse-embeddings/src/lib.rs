@@ -6,6 +6,8 @@
 )]
 
 mod error;
+#[cfg(feature = "billing")]
+mod pricing;
 mod provider;
 mod server;
 mod types;

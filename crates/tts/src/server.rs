@@ -1,5 +1,5 @@
 use secrecy::SecretString;
-use synapse_config::{FailMode, SpendFailModes, TtsProviderConfig, TtsProviderType};
+use synapse_config::{TtsProviderConfig, TtsProviderType};
 
 use crate::{
     error::TtsError,
@@ -17,10 +17,6 @@ pub struct Server {
     /// Billing client for pre-request credit checks
     #[cfg(feature = "billing")]
     billing_client: Option<synapse_billing::AetherClient>,
-    /// Behavior when billing service is unreachable during a spend check, by
-    /// where the request's spend is charged
-    #[cfg(feature = "billing")]
-    billing_fail_mode: SpendFailModes,
     #[cfg(feature = "billing")]
     margins: synapse_core::MarginPolicy,
 }
@@ -38,14 +34,8 @@ impl Server {
     ///
     /// Must be called before the server is shared with handlers.
     #[cfg(feature = "billing")]
-    pub fn set_billing_client(
-        &mut self,
-        client: synapse_billing::AetherClient,
-        fail_modes: SpendFailModes,
-        margins: synapse_core::MarginPolicy,
-    ) {
+    pub fn set_billing_client(&mut self, client: synapse_billing::AetherClient, margins: synapse_core::MarginPolicy) {
         self.billing_client = Some(client);
-        self.billing_fail_mode = fail_modes;
         self.margins = margins;
     }
 
@@ -63,7 +53,9 @@ impl Server {
     ///
     /// Routes to a provider based on the model name in the request.
     /// Model format: "provider/model" (e.g. "openai/tts-1" or "elevenlabs/`eleven_multilingual_v2`").
-    /// If no provider prefix, uses the first configured provider.
+    /// If no provider prefix, uses the first configured provider. A managed
+    /// request is priced per character from the model's published rate and
+    /// refused when the model has none
     pub async fn synthesize(
         &self,
         request: SpeechRequest,
@@ -93,48 +85,56 @@ impl Server {
         )
         .map_err(|e| TtsError::InvalidRequest(e.to_string()))?;
 
-        // Pre-request spend check for managed billing
+        // A managed synthesis is priced, or refused, before the provider is
+        // called. OpenAI bills speech per input character, so the estimate is
+        // also the charge
         #[cfg(feature = "billing")]
-        {
-            // Estimate cost based on character count (~$0.015/1K chars for TTS)
-            let char_count = request.input.len();
-            #[allow(clippy::cast_precision_loss)]
-            let estimated_cost = self.charge(
-                context,
-                provider.key_provider(),
-                char_count as f64 * SPEECH_USD_PER_CHARACTER,
-            );
-            if estimated_cost > 0.0 {
-                self.check_spend(context, estimated_cost).await?;
-            }
-        }
+        let (billing_meta, held) = {
+            let per_mchar = managed_speech_price(context, provider.key_provider(), provider.name(), &request.model)?;
+            let char_count = request.input.chars().count();
+            let base_cost = per_mchar.map_or(0.0, |price| crate::pricing::speech_usd(price, char_count));
+            let estimated_cost = self.charge(context, provider.key_provider(), base_cost);
+            let held = self.reserve_spend(context, estimated_cost).await?;
 
-        // Capture billing metadata before request is consumed
-        #[cfg(feature = "billing")]
-        let billing_meta = {
-            let model_id = request.model.clone();
-            #[allow(clippy::cast_possible_truncation)]
-            let char_count = request.input.len() as u32;
             let pname = if provider_name.is_empty() {
                 provider.name().to_owned()
             } else {
                 provider_name.to_owned()
             };
-            (pname, model_id, char_count, provider.key_provider())
+            let char_count = u32::try_from(char_count).unwrap_or(u32::MAX);
+            (
+                (
+                    pname,
+                    request.model.clone(),
+                    char_count,
+                    provider.key_provider(),
+                    base_cost,
+                ),
+                held,
+            )
         };
 
-        let response = provider.synthesize(request, context, api_key).await?;
+        let response = match provider.synthesize(request, context, api_key).await {
+            Ok(response) => response,
+            Err(e) => {
+                // Nothing was served, so the reservation is freed uncharged
+                #[cfg(feature = "billing")]
+                if let Some(reservation) = held {
+                    reservation.release();
+                }
+                return Err(e);
+            }
+        };
 
         // Post-request billing: record usage and charge the actual cost
         #[cfg(feature = "billing")]
         {
-            let (ref pname, ref model_id, char_count, vendor) = billing_meta;
+            let (ref pname, ref model_id, char_count, vendor, base_cost) = billing_meta;
             let request_id = uuid::Uuid::new_v4().to_string();
             // Marked up by the vendor the provider calls, like its BYOK key
-            let charged_usd = self.charge(context, vendor, f64::from(char_count) * SPEECH_USD_PER_CHARACTER);
+            let charged_usd = self.charge(context, vendor, base_cost);
             self.record_usage(context, pname, model_id, char_count, &request_id);
-            self.settle_spend(context, pname, model_id, charged_usd, &request_id)
-                .await;
+            Self::settle_spend(held, pname, model_id, charged_usd).await;
             synapse_core::report_served_usage(
                 &context.parts.extensions,
                 synapse_core::ServedUsage {
@@ -154,66 +154,55 @@ impl Server {
         Ok(response)
     }
 
-    /// Check that the estimated cost is covered: by the credit wallet, or by
-    /// the product's included allowance when it includes AI in its tier
+    /// Reserve the estimated cost before serving: a hold on the credit
+    /// wallet, or a check of the product's included allowance
+    ///
+    /// Fails closed: a managed request is refused when billing cannot be
+    /// reached, since its reservation is the only bound on its spend
     #[cfg(feature = "billing")]
-    async fn check_spend(&self, context: &RequestContext, estimated_cost: f64) -> crate::error::Result<()> {
+    async fn reserve_spend(
+        &self,
+        context: &RequestContext,
+        estimated_cost: f64,
+    ) -> crate::error::Result<Option<synapse_billing::Reservation>> {
         let Some(ref client) = self.billing_client else {
-            return Ok(());
+            return Ok(None);
         };
 
         let Some(ref identity) = context.billing_identity else {
-            return Ok(());
+            return Ok(None);
         };
 
         if identity.mode != synapse_core::BillingMode::Managed {
-            return Ok(());
+            return Ok(None);
         }
 
         match client
-            .check_spend(
+            .reserve_spend(
                 &identity.app_id,
                 &identity.entity_type,
                 &identity.entity_id,
                 estimated_cost,
+                false,
+                "speech",
             )
             .await
         {
-            Ok(synapse_billing::SpendCheck::Allowed) => Ok(()),
-            Ok(synapse_billing::SpendCheck::InsufficientCredits { balance }) => Err(TtsError::InvalidRequest(format!(
+            Ok(synapse_billing::Reserve::Reserved(reservation)) => Ok(Some(*reservation)),
+            Ok(synapse_billing::Reserve::InsufficientCredits { balance }) => Err(TtsError::InvalidRequest(format!(
                 "insufficient credits: estimated cost ${estimated_cost:.4} exceeds available balance ${balance:.4}"
             ))),
-            Ok(synapse_billing::SpendCheck::AllowanceExhausted) => Err(TtsError::AllowanceExhausted),
+            Ok(synapse_billing::Reserve::AllowanceExhausted) => Err(TtsError::AllowanceExhausted),
             // A free account that never bought credits may not spend the wallet
-            Ok(synapse_billing::SpendCheck::PaymentRequired) => Err(TtsError::PaymentRequired),
-            // A wallet-billed request follows `wallet_fail_mode` (closed by
-            // default): its balance is the only bound on its spend
-            Err(e) => match self.billing_fail_mode.for_spend(client.bills_wallet(&identity.app_id)) {
-                FailMode::Degraded => {
-                    tracing::error!(
-                        error = %e,
-                        entity_id = %identity.entity_id,
-                        "spend check failed, allowing TTS request (degraded mode)"
-                    );
-                    Ok(())
-                }
-                FailMode::Open => {
-                    tracing::warn!(
-                        error = %e,
-                        entity_id = %identity.entity_id,
-                        "spend check failed, allowing TTS request (fail-open mode)"
-                    );
-                    Ok(())
-                }
-                FailMode::Closed => {
-                    tracing::error!(
-                        error = %e,
-                        entity_id = %identity.entity_id,
-                        "spend check failed, rejecting TTS request (fail-closed mode)"
-                    );
-                    Err(TtsError::BillingUnavailable)
-                }
-            },
+            Ok(synapse_billing::Reserve::PaymentRequired) => Err(TtsError::PaymentRequired),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    entity_id = %identity.entity_id,
+                    "spend reservation failed, refusing managed speech request (fail closed)"
+                );
+                Err(TtsError::BillingUnavailable)
+            }
         }
     }
 
@@ -252,57 +241,51 @@ impl Server {
         });
     }
 
-    /// Charge the actual cost after a successful synthesis to the credit wallet, or to the
-    /// product's included allowance
+    /// Settle the reservation at the actual cost of the served request
     #[cfg(feature = "billing")]
     async fn settle_spend(
-        &self,
-        context: &RequestContext,
+        held: Option<synapse_billing::Reservation>,
         provider_name: &str,
         model_id: &str,
         actual_cost: f64,
-        request_id: &str,
     ) {
-        let Some(ref client) = self.billing_client else {
-            return;
-        };
-
-        let Some(ref identity) = context.billing_identity else {
-            return;
-        };
-
-        if identity.mode != synapse_core::BillingMode::Managed {
-            return;
-        }
-
-        if actual_cost <= 0.0 {
-            return;
-        }
-
-        let charge = synapse_billing::SpendCharge {
-            amount_usd: actual_cost,
-            description: format!("{provider_name}/{model_id}"),
-            idempotency_key: request_id.to_owned(),
-            reference_type: "speech".to_owned(),
-        };
-
-        if let Err(e) = client
-            .settle_spend(&identity.app_id, &identity.entity_type, &identity.entity_id, &charge)
-            .await
-        {
-            tracing::warn!(
-                error = %e,
-                entity_id = %identity.entity_id,
-                cost = actual_cost,
-                "failed to charge usage after speech synthesis"
-            );
+        if let Some(reservation) = held {
+            reservation
+                .settle(actual_cost.max(0.0), &format!("{provider_name}/{model_id}"))
+                .await;
         }
     }
 }
 
-/// Upstream cost per synthesized character (~$0.015/1K chars)
+/// Upstream price per million characters of a managed synthesis (`None`
+/// when the request is not managed, so nothing is charged)
+///
+/// # Errors
+///
+/// Returns `ModelNotPriced` for a managed request whose model has no
+/// published price: serving it on Omni's key would bill nothing
 #[cfg(feature = "billing")]
-const SPEECH_USD_PER_CHARACTER: f64 = 0.000_015;
+fn managed_speech_price(
+    context: &RequestContext,
+    vendor: &str,
+    provider_name: &str,
+    model: &str,
+) -> crate::error::Result<Option<f64>> {
+    let managed = context
+        .billing_identity
+        .as_ref()
+        .is_some_and(|identity| identity.mode == synapse_core::BillingMode::Managed);
+    if !managed {
+        return Ok(None);
+    }
+
+    let bare = model.split_once('/').map_or(model, |(_, name)| name);
+    crate::pricing::speech_price_per_mchar(vendor, bare)
+        .map(Some)
+        .ok_or_else(|| TtsError::ModelNotPriced {
+            model: format!("{provider_name}/{bare}"),
+        })
+}
 
 /// Builder for constructing the TTS server from configuration
 pub struct TtsServerBuilder<'a> {
@@ -357,7 +340,6 @@ impl<'a> TtsServerBuilder<'a> {
             #[cfg(feature = "billing")]
             billing_client: None,
             #[cfg(feature = "billing")]
-            billing_fail_mode: SpendFailModes::default(),
             #[cfg(feature = "billing")]
             margins: synapse_core::MarginPolicy::default(),
         })
@@ -392,7 +374,6 @@ mod key_tests {
             #[cfg(feature = "billing")]
             billing_client: None,
             #[cfg(feature = "billing")]
-            billing_fail_mode: synapse_config::SpendFailModes::default(),
             #[cfg(feature = "billing")]
             margins: synapse_core::MarginPolicy::default(),
         }
@@ -587,7 +568,6 @@ mod key_tests {
 mod paying_customer_tests {
     use secrecy::SecretString;
     use synapse_billing::{AetherClient, PayingCustomerGate};
-    use synapse_config::FailMode;
     use synapse_core::{BillingIdentity, BillingMode};
     use wiremock::matchers::{method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -623,7 +603,7 @@ mod paying_customer_tests {
             .mount(&aether)
             .await;
         // Free grants in the wallet must not make it spendable
-        Mock::given(path_regex(r"^/credits/.+/(check|deduct)$"))
+        Mock::given(path_regex(r"^/credits/.+/(check|deduct|holds|holds/settle)$"))
             .respond_with(ResponseTemplate::new(200))
             .expect(0)
             .mount(&aether)
@@ -642,7 +622,6 @@ mod paying_customer_tests {
             ))],
             usage_recorder: None,
             billing_client: Some(client),
-            billing_fail_mode: synapse_config::SpendFailModes::uniform(FailMode::Closed),
             margins: synapse_core::MarginPolicy::default(),
         };
         let (parts, ()) = http::Request::new(()).into_parts();
@@ -675,5 +654,205 @@ mod paying_customer_tests {
         assert!(matches!(err, TtsError::PaymentRequired));
         assert_eq!(err.status_code(), axum::http::StatusCode::PAYMENT_REQUIRED);
         assert_eq!(err.error_type(), "payment_required");
+    }
+}
+
+#[cfg(all(test, feature = "billing"))]
+mod pricing_tests {
+    use std::collections::HashMap;
+
+    use secrecy::SecretString;
+    use synapse_billing::AetherClient;
+    use synapse_core::{BillingIdentity, BillingMode, MarginPolicy};
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::Server;
+    use crate::error::TtsError;
+    use crate::provider::{TtsProvider, elevenlabs::ElevenLabsProvider, openai_tts::OpenAiTtsProvider};
+    use crate::request::RequestContext;
+    use crate::types::SpeechRequest;
+
+    /// The gateway's own product at cost (no margin), so a charge is the
+    /// upstream price
+    fn server(provider: Box<dyn TtsProvider>, aether: &MockServer) -> Server {
+        let client = AetherClient::new(
+            reqwest::Url::parse(&format!("{}/", aether.uri())).unwrap(),
+            SecretString::from("aether-key".to_owned()),
+        )
+        .unwrap();
+        Server {
+            providers: vec![provider],
+            usage_recorder: None,
+            billing_client: Some(client),
+            margins: MarginPolicy {
+                default_app_id: "synapse".to_owned(),
+                ..MarginPolicy::default()
+            },
+        }
+    }
+
+    fn openai(upstream: &MockServer) -> Box<dyn TtsProvider> {
+        Box::new(OpenAiTtsProvider::new(
+            "openai".to_owned(),
+            SecretString::from("configured-key".to_owned()),
+            Some(format!("{}/v1", upstream.uri())),
+        ))
+    }
+
+    fn context(mode: BillingMode) -> RequestContext {
+        let (parts, ()) = http::Request::new(()).into_parts();
+        RequestContext {
+            parts,
+            api_key: None,
+            client_identity: None,
+            authentication: synapse_core::Authentication::default(),
+            billing_identity: Some(BillingIdentity {
+                app_id: "synapse".to_owned(),
+                entity_type: "user".to_owned(),
+                entity_id: "usr_1".to_owned(),
+                mode,
+                plan: None,
+            }),
+            provider_keys: HashMap::from([("elevenlabs".to_owned(), SecretString::from("byok-elevenlabs"))]),
+        }
+    }
+
+    fn request(model: &str, input: String) -> SpeechRequest {
+        SpeechRequest {
+            model: model.to_owned(),
+            input,
+            voice: "alloy".to_owned(),
+            response_format: None,
+            speed: None,
+        }
+    }
+
+    async fn mount_audio(upstream: &MockServer, times: u64) {
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![1, 2, 3]))
+            .expect(times)
+            .mount(upstream)
+            .await;
+    }
+
+    /// Serve `model` on a funded wallet and return the amount deducted
+    async fn charged(model: &str, input: String) -> f64 {
+        let (upstream, aether) = (MockServer::start().await, MockServer::start().await);
+        mount_audio(&upstream, 1).await;
+        Mock::given(method("POST"))
+            .and(path("/credits/synapse/user/usr_1/holds"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 10.0 })),
+            )
+            .expect(1)
+            .mount(&aether)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/credits/synapse/user/usr_1/holds/settle"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "success": true })))
+            .expect(1)
+            .mount(&aether)
+            .await;
+
+        server(openai(&upstream), &aether)
+            .synthesize(request(model, input), &context(BillingMode::Managed))
+            .await
+            .unwrap();
+
+        let received = aether.received_requests().await.unwrap();
+        let deduct = received
+            .iter()
+            .find(|r| r.url.path().ends_with("/holds/settle"))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&deduct.body).unwrap();
+        assert_eq!(body["referenceType"], "speech");
+        body["amount"].as_f64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn tts_1_is_charged_15_dollars_per_million_characters() {
+        let amount = charged("tts-1", "a".repeat(10_000)).await;
+        assert!((amount - 0.15).abs() < 1e-9, "{amount}");
+    }
+
+    #[tokio::test]
+    async fn tts_1_hd_is_charged_at_its_own_higher_price() {
+        let amount = charged("openai/tts-1-hd", "a".repeat(10_000)).await;
+        assert!((amount - 0.30).abs() < 1e-9, "{amount}");
+    }
+
+    #[tokio::test]
+    async fn gpt_4o_mini_tts_is_charged_from_its_token_prices() {
+        let amount = charged("gpt-4o-mini-tts", "a".repeat(10_000)).await;
+        assert!((amount - 0.2015).abs() < 1e-9, "{amount}");
+    }
+
+    // 10,000 two-byte characters are 10,000 characters, not 20,000 bytes
+    #[tokio::test]
+    async fn input_is_counted_in_characters_not_bytes() {
+        let amount = charged("tts-1", "é".repeat(10_000)).await;
+        assert!((amount - 0.15).abs() < 1e-9, "{amount}");
+    }
+
+    #[tokio::test]
+    async fn managed_synthesis_on_an_unpriced_model_is_refused_before_billing_or_the_provider() {
+        for (provider_model, use_elevenlabs) in
+            [("openai/gpt-9-tts", false), ("elevenlabs/eleven_multilingual_v2", true)]
+        {
+            let (upstream, aether) = (MockServer::start().await, MockServer::start().await);
+            mount_audio(&upstream, 0).await;
+            Mock::given(path_regex(r"^/(credits|usage|entitlements)/"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&aether)
+                .await;
+            let provider: Box<dyn TtsProvider> = if use_elevenlabs {
+                Box::new(ElevenLabsProvider::new(
+                    "elevenlabs".to_owned(),
+                    SecretString::from("configured-key".to_owned()),
+                    Some(upstream.uri()),
+                ))
+            } else {
+                openai(&upstream)
+            };
+
+            let Err(err) = server(provider, &aether)
+                .synthesize(
+                    request(provider_model, "hello".to_owned()),
+                    &context(BillingMode::Managed),
+                )
+                .await
+            else {
+                panic!("{provider_model} must be refused");
+            };
+
+            assert!(matches!(err, TtsError::ModelNotPriced { .. }), "{err:?}");
+            assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn byok_synthesis_on_an_unpriced_model_is_served_uncharged() {
+        let (upstream, aether) = (MockServer::start().await, MockServer::start().await);
+        mount_audio(&upstream, 1).await;
+        Mock::given(path_regex(r"^/(credits|usage)/"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&aether)
+            .await;
+        let provider = Box::new(ElevenLabsProvider::new(
+            "elevenlabs".to_owned(),
+            SecretString::from("configured-key".to_owned()),
+            Some(upstream.uri()),
+        ));
+
+        server(provider, &aether)
+            .synthesize(
+                request("elevenlabs/eleven_multilingual_v2", "hello".to_owned()),
+                &context(BillingMode::Byok),
+            )
+            .await
+            .unwrap();
     }
 }

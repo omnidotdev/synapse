@@ -41,10 +41,10 @@ fn prod_config_declares_posture_c_products() {
     }
 }
 
-/// A wallet-billed managed request must never be served unbilled during an
-/// Aether outage, whatever the general fail mode is
+/// Managed spend always fails closed, so prod no longer carries the
+/// deprecated wallet fail mode that once let it be relaxed
 #[test]
-fn prod_config_fails_wallet_spend_checks_closed() {
+fn prod_config_has_no_relaxable_spend_fail_mode() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/synapse.prod.toml");
     let raw = std::fs::read_to_string(path).expect("read prod config");
     let placeholders = regex::Regex::new(r"\{\{.*?\}\}").expect("placeholder pattern");
@@ -52,11 +52,7 @@ fn prod_config_fails_wallet_spend_checks_closed() {
     let config: synapse_config::Config = toml::from_str(&expanded).expect("parse prod config");
     let billing = config.billing.expect("billing configured");
 
-    assert_eq!(billing.wallet_fail_mode, synapse_config::FailMode::Closed);
-    assert_eq!(
-        billing.spend_fail_modes().for_spend(true),
-        &synapse_config::FailMode::Closed
-    );
+    assert_eq!(billing.wallet_fail_mode, None);
 }
 
 /// Managed AI on the pooled credit wallet is never spendable by a free

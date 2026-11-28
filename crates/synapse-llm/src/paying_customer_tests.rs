@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use axum::body::Body;
 use secrecy::SecretString;
 use synapse_billing::{AetherClient, PayingCustomerGate, SpendPolicy};
-use synapse_config::{FailMode, SpendFailModes};
 use synapse_core::BillingMode;
 use tower::ServiceExt;
 use url::Url;
@@ -17,17 +16,12 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::error::LlmError;
 use crate::handler::llm_router;
-use crate::spend_tests::{MODEL, context, llm_state_with, mount_completion, mount_usage_meters, request};
+use crate::spend_tests::{MODEL, context, llm_state, mount_completion, mount_usage_meters, request};
 use crate::state::LlmState;
 
-const PROD_FAIL_MODES: SpendFailModes = SpendFailModes {
-    default: FailMode::Degraded,
-    wallet: FailMode::Closed,
-};
-
 /// State whose spend checks run behind the paying-customer gate
-async fn gated_state(provider: &MockServer, aether: &MockServer, fail_modes: SpendFailModes) -> LlmState {
-    let mut state = llm_state_with(provider, aether, fail_modes.clone()).await;
+async fn gated_state(provider: &MockServer, aether: &MockServer) -> LlmState {
+    let mut state = llm_state(provider, aether).await;
     let client = AetherClient::new(
         Url::parse(&format!("{}/", aether.uri())).unwrap(),
         SecretString::from("aether-key".to_owned()),
@@ -38,7 +32,7 @@ async fn gated_state(provider: &MockServer, aether: &MockServer, fail_modes: Spe
         "ai_credits".to_owned(),
     )])))
     .with_paying_customer_gate(PayingCustomerGate::new());
-    state.set_billing_client(client, fail_modes);
+    state.set_billing_client(client);
     state
 }
 
@@ -66,16 +60,16 @@ async fn mount_funding(aether: &MockServer, is_paying: bool) {
 
 /// A wallet stocked with free grants: enough balance, never charged
 async fn mount_free_grant_wallet(aether: &MockServer, checks: u64) {
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/usr_1/check"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "sufficient": true, "balance": 25.0
-        })))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 25.0 })),
+        )
         .expect(checks)
         .mount(aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/facet/user/usr_1/deduct"))
+        .and(path("/credits/facet/user/usr_1/holds/settle"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true, "balance": 21.0
         })))
@@ -97,7 +91,7 @@ async fn a_free_account_is_refused_with_402_before_the_provider_is_called() {
     mount_completion(&provider, 0).await;
     mount_free_account(&aether).await;
 
-    let state = gated_state(&provider, &aether, PROD_FAIL_MODES).await;
+    let state = gated_state(&provider, &aether).await;
 
     let err = state
         .complete(request(false), context("facet", "user", "usr_1"))
@@ -123,7 +117,7 @@ async fn a_free_account_is_refused_before_streaming() {
     mount_completion(&provider, 0).await;
     mount_free_account(&aether).await;
 
-    let state = gated_state(&provider, &aether, PROD_FAIL_MODES).await;
+    let state = gated_state(&provider, &aether).await;
 
     let result = state
         .complete_stream(request(true), context("facet", "user", "usr_1"))
@@ -141,7 +135,7 @@ async fn a_free_account_that_bought_credits_is_served() {
     mount_free_grant_wallet(&aether, 1).await;
     mount_usage_meters(&aether).await;
 
-    let state = gated_state(&provider, &aether, PROD_FAIL_MODES).await;
+    let state = gated_state(&provider, &aether).await;
 
     state
         .complete(request(false), context("facet", "user", "usr_1"))
@@ -162,7 +156,7 @@ async fn a_paid_tier_is_served_without_a_funding_check() {
     mount_free_grant_wallet(&aether, 1).await;
     mount_usage_meters(&aether).await;
 
-    let state = gated_state(&provider, &aether, PROD_FAIL_MODES).await;
+    let state = gated_state(&provider, &aether).await;
 
     state
         .complete(request(false), context("facet", "user", "usr_1"))
@@ -171,42 +165,21 @@ async fn a_paid_tier_is_served_without_a_funding_check() {
 }
 
 #[tokio::test]
-async fn an_unreachable_funding_check_follows_the_wallet_fail_mode() {
-    for (wallet, served) in [(FailMode::Closed, false), (FailMode::Degraded, true)] {
-        let (provider, aether) = (MockServer::start().await, MockServer::start().await);
-        mount_completion(&provider, u64::from(served)).await;
-        mount_tier(&aether, "free").await;
-        Mock::given(method("GET"))
-            .and(path("/credits/facet/user/usr_1/funding"))
-            .respond_with(ResponseTemplate::new(503))
-            .mount(&aether)
-            .await;
-        mount_usage_meters(&aether).await;
-        Mock::given(method("POST"))
-            .and(path("/credits/facet/user/usr_1/deduct"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "success": true, "balance": 0.0
-            })))
-            .mount(&aether)
-            .await;
+async fn an_unreachable_funding_check_fails_closed() {
+    let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+    mount_completion(&provider, 0).await;
+    mount_tier(&aether, "free").await;
+    Mock::given(method("GET"))
+        .and(path("/credits/facet/user/usr_1/funding"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&aether)
+        .await;
 
-        let modes = SpendFailModes {
-            default: FailMode::Degraded,
-            wallet: wallet.clone(),
-        };
-        let state = gated_state(&provider, &aether, modes).await;
+    let state = gated_state(&provider, &aether).await;
 
-        let result = state.complete(request(false), context("facet", "user", "usr_1")).await;
+    let result = state.complete(request(false), context("facet", "user", "usr_1")).await;
 
-        if served {
-            assert!(result.is_ok(), "{wallet:?} must serve through the outage");
-        } else {
-            assert!(
-                matches!(result, Err(LlmError::BillingUnavailable)),
-                "{wallet:?} must refuse with 503"
-            );
-        }
-    }
+    assert!(matches!(result, Err(LlmError::BillingUnavailable)));
 }
 
 #[tokio::test]
@@ -228,7 +201,7 @@ async fn an_allowance_product_is_not_gated() {
         .mount(&aether)
         .await;
 
-    let state = gated_state(&provider, &aether, PROD_FAIL_MODES).await;
+    let state = gated_state(&provider, &aether).await;
 
     state
         .complete(request(false), context("myfi", "organization", "org_1"))
@@ -247,7 +220,7 @@ async fn byok_is_not_gated() {
         .mount(&aether)
         .await;
 
-    let state = gated_state(&provider, &aether, PROD_FAIL_MODES).await;
+    let state = gated_state(&provider, &aether).await;
     let mut ctx = context("facet", "user", "usr_1");
     if let Some(identity) = ctx.billing_identity.as_mut() {
         identity.mode = BillingMode::Byok;
@@ -276,8 +249,8 @@ async fn the_refusal_renders_as_a_distinct_openai_error() {
     mount_completion(&provider, 0).await;
     mount_free_account(&aether).await;
 
-    let router = llm_router(gated_state(&provider, &aether, PROD_FAIL_MODES).await)
-        .layer(axum::Extension(context("facet", "user", "usr_1")));
+    let router =
+        llm_router(gated_state(&provider, &aether).await).layer(axum::Extension(context("facet", "user", "usr_1")));
     let chat = serde_json::json!({
         "model": format!("mock/{MODEL}"),
         "messages": [{ "role": "user", "content": "hello" }],
@@ -305,8 +278,8 @@ async fn the_refusal_renders_as_a_distinct_anthropic_error() {
     mount_completion(&provider, 0).await;
     mount_free_account(&aether).await;
 
-    let router = llm_router(gated_state(&provider, &aether, PROD_FAIL_MODES).await)
-        .layer(axum::Extension(context("facet", "user", "usr_1")));
+    let router =
+        llm_router(gated_state(&provider, &aether).await).layer(axum::Extension(context("facet", "user", "usr_1")));
     let messages = serde_json::json!({
         "model": format!("mock/{MODEL}"),
         "max_tokens": 100,

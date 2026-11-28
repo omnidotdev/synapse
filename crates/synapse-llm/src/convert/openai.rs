@@ -21,7 +21,9 @@ impl From<OpenAiRequest> for CompletionRequest {
             params: CompletionParams {
                 temperature: req.temperature,
                 top_p: req.top_p,
-                max_tokens: req.max_tokens,
+                // Either name bounds the output; a request that sets only
+                // the newer one must not reach the spend check unbounded
+                max_tokens: req.max_tokens.or(req.max_completion_tokens),
                 stop: req.stop,
                 frequency_penalty: req.frequency_penalty,
                 presence_penalty: req.presence_penalty,
@@ -185,6 +187,7 @@ impl From<&CompletionRequest> for OpenAiRequest {
             temperature: req.params.temperature,
             top_p: req.params.top_p,
             max_tokens: req.params.max_tokens,
+            max_completion_tokens: None,
             stop: req.params.stop.clone(),
             frequency_penalty: req.params.frequency_penalty,
             presence_penalty: req.params.presence_penalty,

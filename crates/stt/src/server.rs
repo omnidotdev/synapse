@@ -1,5 +1,5 @@
 use secrecy::SecretString;
-use synapse_config::{FailMode, SpendFailModes, SttProviderConfig, SttProviderType};
+use synapse_config::{SttProviderConfig, SttProviderType};
 
 use crate::{
     error::SttError,
@@ -17,10 +17,6 @@ pub struct Server {
     /// Billing client for pre-request credit checks
     #[cfg(feature = "billing")]
     billing_client: Option<synapse_billing::AetherClient>,
-    /// Behavior when billing service is unreachable during a spend check, by
-    /// where the request's spend is charged
-    #[cfg(feature = "billing")]
-    billing_fail_mode: SpendFailModes,
     #[cfg(feature = "billing")]
     margins: synapse_core::MarginPolicy,
 }
@@ -38,14 +34,8 @@ impl Server {
     ///
     /// Must be called before the server is shared with handlers.
     #[cfg(feature = "billing")]
-    pub fn set_billing_client(
-        &mut self,
-        client: synapse_billing::AetherClient,
-        fail_modes: SpendFailModes,
-        margins: synapse_core::MarginPolicy,
-    ) {
+    pub fn set_billing_client(&mut self, client: synapse_billing::AetherClient, margins: synapse_core::MarginPolicy) {
         self.billing_client = Some(client);
-        self.billing_fail_mode = fail_modes;
         self.margins = margins;
     }
 
@@ -63,7 +53,10 @@ impl Server {
     ///
     /// Routes to a provider based on the model name in the request.
     /// Model format: "provider/model" (e.g. "openai/whisper-1" or "deepgram/nova-2").
-    /// If no provider prefix, uses the first configured provider.
+    /// If no provider prefix, uses the first configured provider. A managed
+    /// request is spend-checked on an estimate from the upload size, charged
+    /// on the duration or token usage the provider reports, and refused when
+    /// the model has no published price
     pub async fn transcribe(
         &self,
         request: TranscriptionRequest,
@@ -93,21 +86,17 @@ impl Server {
         )
         .map_err(|e| SttError::InvalidRequest(e.to_string()))?;
 
-        // Pre-request spend check for managed billing
+        // A managed transcription is priced, or refused, before the provider
+        // is called, and spend-checked on an estimate from the upload size
         #[cfg(feature = "billing")]
-        {
-            // Estimate cost based on audio size (rough proxy: 1 second ~= 16KB at 16kHz 16-bit mono)
-            #[allow(clippy::cast_precision_loss)]
-            let estimated_duration_secs = request.audio.len() as f64 / 16_000.0;
-            let estimated_cost = self.charge(
-                context,
-                provider.key_provider(),
-                estimated_duration_secs * TRANSCRIPTION_USD_PER_SECOND,
-            );
-            if estimated_cost > 0.0 {
-                self.check_spend(context, estimated_cost).await?;
-            }
-        }
+        let price = managed_stt_price(context, provider.key_provider(), provider.name(), &request.model)?;
+        #[cfg(feature = "billing")]
+        let estimate = price.map_or(0.0, |price| price.estimate_usd(request.audio.len()));
+        #[cfg(feature = "billing")]
+        let held = {
+            let estimated_cost = self.charge(context, provider.key_provider(), estimate);
+            self.reserve_spend(context, estimated_cost).await?
+        };
 
         // Capture billing metadata before request is consumed
         #[cfg(feature = "billing")]
@@ -122,20 +111,37 @@ impl Server {
             (pname, model_id, audio_bytes, provider.key_provider())
         };
 
-        let response = provider.transcribe(request, context, api_key).await?;
+        let response = match provider.transcribe(request, context, api_key).await {
+            Ok(response) => response,
+            Err(e) => {
+                // Nothing was served, so the reservation is freed uncharged
+                #[cfg(feature = "billing")]
+                if let Some(reservation) = held {
+                    reservation.release();
+                }
+                return Err(e);
+            }
+        };
 
         // Post-request billing: record usage and charge the actual cost
         #[cfg(feature = "billing")]
         {
             let (ref pname, ref model_id, audio_bytes, vendor) = billing_meta;
             let request_id = uuid::Uuid::new_v4().to_string();
+            // Trued up to the duration or usage the provider reports; the
+            // upload size estimate stands only when it reports neither.
             // Marked up by the vendor the provider calls (`openai` for
             // Whisper), like its BYOK key, never by its configured name
-            let duration_secs = f64::from(audio_bytes) / 16_000.0;
-            let charged_usd = self.charge(context, vendor, duration_secs * TRANSCRIPTION_USD_PER_SECOND);
+            let base_cost = price.map_or(0.0, |price| {
+                response
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| price.usage_usd(usage))
+                    .unwrap_or(estimate)
+            });
+            let charged_usd = self.charge(context, vendor, base_cost);
             self.record_usage(context, pname, model_id, audio_bytes, &request_id);
-            self.settle_spend(context, pname, model_id, charged_usd, &request_id)
-                .await;
+            Self::settle_spend(held, pname, model_id, charged_usd).await;
             synapse_core::report_served_usage(
                 &context.parts.extensions,
                 synapse_core::ServedUsage {
@@ -155,66 +161,55 @@ impl Server {
         Ok(response)
     }
 
-    /// Check that the estimated cost is covered: by the credit wallet, or by
-    /// the product's included allowance when it includes AI in its tier
+    /// Reserve the estimated cost before serving: a hold on the credit
+    /// wallet, or a check of the product's included allowance
+    ///
+    /// Fails closed: a managed request is refused when billing cannot be
+    /// reached, since its reservation is the only bound on its spend
     #[cfg(feature = "billing")]
-    async fn check_spend(&self, context: &RequestContext, estimated_cost: f64) -> crate::error::Result<()> {
+    async fn reserve_spend(
+        &self,
+        context: &RequestContext,
+        estimated_cost: f64,
+    ) -> crate::error::Result<Option<synapse_billing::Reservation>> {
         let Some(ref client) = self.billing_client else {
-            return Ok(());
+            return Ok(None);
         };
 
         let Some(ref identity) = context.billing_identity else {
-            return Ok(());
+            return Ok(None);
         };
 
         if identity.mode != synapse_core::BillingMode::Managed {
-            return Ok(());
+            return Ok(None);
         }
 
         match client
-            .check_spend(
+            .reserve_spend(
                 &identity.app_id,
                 &identity.entity_type,
                 &identity.entity_id,
                 estimated_cost,
+                false,
+                "transcription",
             )
             .await
         {
-            Ok(synapse_billing::SpendCheck::Allowed) => Ok(()),
-            Ok(synapse_billing::SpendCheck::InsufficientCredits { balance }) => Err(SttError::InvalidRequest(format!(
+            Ok(synapse_billing::Reserve::Reserved(reservation)) => Ok(Some(*reservation)),
+            Ok(synapse_billing::Reserve::InsufficientCredits { balance }) => Err(SttError::InvalidRequest(format!(
                 "insufficient credits: estimated cost ${estimated_cost:.4} exceeds available balance ${balance:.4}"
             ))),
-            Ok(synapse_billing::SpendCheck::AllowanceExhausted) => Err(SttError::AllowanceExhausted),
+            Ok(synapse_billing::Reserve::AllowanceExhausted) => Err(SttError::AllowanceExhausted),
             // A free account that never bought credits may not spend the wallet
-            Ok(synapse_billing::SpendCheck::PaymentRequired) => Err(SttError::PaymentRequired),
-            // A wallet-billed request follows `wallet_fail_mode` (closed by
-            // default): its balance is the only bound on its spend
-            Err(e) => match self.billing_fail_mode.for_spend(client.bills_wallet(&identity.app_id)) {
-                FailMode::Degraded => {
-                    tracing::error!(
-                        error = %e,
-                        entity_id = %identity.entity_id,
-                        "spend check failed, allowing STT request (degraded mode)"
-                    );
-                    Ok(())
-                }
-                FailMode::Open => {
-                    tracing::warn!(
-                        error = %e,
-                        entity_id = %identity.entity_id,
-                        "spend check failed, allowing STT request (fail-open mode)"
-                    );
-                    Ok(())
-                }
-                FailMode::Closed => {
-                    tracing::error!(
-                        error = %e,
-                        entity_id = %identity.entity_id,
-                        "spend check failed, rejecting STT request (fail-closed mode)"
-                    );
-                    Err(SttError::BillingUnavailable)
-                }
-            },
+            Ok(synapse_billing::Reserve::PaymentRequired) => Err(SttError::PaymentRequired),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    entity_id = %identity.entity_id,
+                    "spend reservation failed, refusing managed transcription request (fail closed)"
+                );
+                Err(SttError::BillingUnavailable)
+            }
         }
     }
 
@@ -252,57 +247,51 @@ impl Server {
         });
     }
 
-    /// Charge the actual cost after a successful transcription to the credit wallet, or to the
-    /// product's included allowance
+    /// Settle the reservation at the actual cost of the served request
     #[cfg(feature = "billing")]
     async fn settle_spend(
-        &self,
-        context: &RequestContext,
+        held: Option<synapse_billing::Reservation>,
         provider_name: &str,
         model_id: &str,
         actual_cost: f64,
-        request_id: &str,
     ) {
-        let Some(ref client) = self.billing_client else {
-            return;
-        };
-
-        let Some(ref identity) = context.billing_identity else {
-            return;
-        };
-
-        if identity.mode != synapse_core::BillingMode::Managed {
-            return;
-        }
-
-        if actual_cost <= 0.0 {
-            return;
-        }
-
-        let charge = synapse_billing::SpendCharge {
-            amount_usd: actual_cost,
-            description: format!("{provider_name}/{model_id}"),
-            idempotency_key: request_id.to_owned(),
-            reference_type: "transcription".to_owned(),
-        };
-
-        if let Err(e) = client
-            .settle_spend(&identity.app_id, &identity.entity_type, &identity.entity_id, &charge)
-            .await
-        {
-            tracing::warn!(
-                error = %e,
-                entity_id = %identity.entity_id,
-                cost = actual_cost,
-                "failed to charge usage after transcription"
-            );
+        if let Some(reservation) = held {
+            reservation
+                .settle(actual_cost.max(0.0), &format!("{provider_name}/{model_id}"))
+                .await;
         }
     }
 }
 
-/// Upstream cost per second of audio (~$0.006/min, Whisper pricing)
+/// Price of a managed transcription (`None` when the request is not managed,
+/// so nothing is charged)
+///
+/// # Errors
+///
+/// Returns `ModelNotPriced` for a managed request whose model has no
+/// published price: serving it on Omni's key would bill nothing
 #[cfg(feature = "billing")]
-const TRANSCRIPTION_USD_PER_SECOND: f64 = 0.0001;
+fn managed_stt_price(
+    context: &RequestContext,
+    vendor: &str,
+    provider_name: &str,
+    model: &str,
+) -> crate::error::Result<Option<&'static crate::pricing::SttPrice>> {
+    let managed = context
+        .billing_identity
+        .as_ref()
+        .is_some_and(|identity| identity.mode == synapse_core::BillingMode::Managed);
+    if !managed {
+        return Ok(None);
+    }
+
+    let bare = model.split_once('/').map_or(model, |(_, name)| name);
+    crate::pricing::stt_price(vendor, bare)
+        .map(Some)
+        .ok_or_else(|| SttError::ModelNotPriced {
+            model: format!("{provider_name}/{bare}"),
+        })
+}
 
 /// Builder for constructing the STT server from configuration
 pub struct SttServerBuilder<'a> {
@@ -357,7 +346,6 @@ impl<'a> SttServerBuilder<'a> {
             #[cfg(feature = "billing")]
             billing_client: None,
             #[cfg(feature = "billing")]
-            billing_fail_mode: SpendFailModes::default(),
             #[cfg(feature = "billing")]
             margins: synapse_core::MarginPolicy::default(),
         })
@@ -392,7 +380,6 @@ mod key_tests {
             #[cfg(feature = "billing")]
             billing_client: None,
             #[cfg(feature = "billing")]
-            billing_fail_mode: synapse_config::SpendFailModes::default(),
             #[cfg(feature = "billing")]
             margins: synapse_core::MarginPolicy::default(),
         }
@@ -622,7 +609,6 @@ mod spend_tests {
 
     use secrecy::SecretString;
     use synapse_billing::AetherClient;
-    use synapse_config::FailMode;
     use synapse_core::{BillingIdentity, BillingMode, MarginPolicy, Modality, ServedUsage, UsageReportSink};
     use wiremock::matchers::{method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -649,7 +635,6 @@ mod spend_tests {
             ))],
             usage_recorder: None,
             billing_client: Some(client),
-            billing_fail_mode: synapse_config::SpendFailModes::uniform(FailMode::Closed),
             margins: MarginPolicy {
                 default_app_id: "synapse".to_owned(),
                 provider_margins: HashMap::from([("openai".to_owned(), 1.3)]),
@@ -705,7 +690,7 @@ mod spend_tests {
             .mount(&aether)
             .await;
         // Free grants in the wallet must not make it spendable
-        Mock::given(path_regex(r"^/credits/.+/(check|deduct)$"))
+        Mock::given(path_regex(r"^/credits/.+/(check|deduct|holds|holds/settle)$"))
             .respond_with(ResponseTemplate::new(200))
             .expect(0)
             .mount(&aether)
@@ -745,15 +730,15 @@ mod spend_tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "text": "hello" })))
             .mount(&upstream)
             .await;
-        Mock::given(method("GET"))
-            .and(path_regex(r"^/credits/.+/check$"))
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/credits/.+/holds$"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "sufficient": true, "balance": 10.0 })),
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 10.0 })),
             )
             .mount(&aether)
             .await;
         Mock::given(method("POST"))
-            .and(path("/credits/synapse/user/usr_1/deduct"))
+            .and(path("/credits/synapse/user/usr_1/holds/settle"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "success": true })))
             .expect(1)
             .mount(&aether)
@@ -776,7 +761,10 @@ mod spend_tests {
             .unwrap();
 
         let deducts = aether.received_requests().await.unwrap();
-        let deduct = deducts.iter().find(|r| r.url.path().ends_with("/deduct")).unwrap();
+        let deduct = deducts
+            .iter()
+            .find(|r| r.url.path().ends_with("/holds/settle"))
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&deduct.body).unwrap();
         assert_eq!(body["amount"], 0.0013);
         assert_eq!(body["referenceType"], "transcription");
@@ -787,5 +775,135 @@ mod spend_tests {
         assert_eq!(reports[0].model, "whisper-1");
         assert_eq!(reports[0].input_tokens, 160_000);
         assert!((reports[0].charged_usd - 0.0013).abs() < 1e-12);
+    }
+
+    fn upload(model: &str, audio_bytes: usize) -> TranscriptionRequest {
+        TranscriptionRequest {
+            audio: vec![0; audio_bytes],
+            filename: "a.wav".to_owned(),
+            content_type: "audio/wav".to_owned(),
+            model: model.to_owned(),
+            language: None,
+            prompt: None,
+            response_format: Some("text".to_owned()),
+            temperature: None,
+        }
+    }
+
+    /// Serve `request` on a funded wallet with the provider answering `body`,
+    /// and return the amount deducted and the provider's received request
+    async fn charged(request: TranscriptionRequest, body: serde_json::Value) -> (f64, Vec<u8>) {
+        let (upstream, aether) = (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/credits/.+/holds$"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 10.0 })),
+            )
+            .expect(1)
+            .mount(&aether)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/credits/synapse/user/usr_1/holds/settle"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "success": true })))
+            .expect(1)
+            .mount(&aether)
+            .await;
+
+        let response = server(&upstream, &aether)
+            .transcribe(request, &context(&Arc::new(Mutex::new(Vec::new()))))
+            .await
+            .unwrap();
+        assert_eq!(response.text, "hello");
+
+        let deducts = aether.received_requests().await.unwrap();
+        let deduct = deducts
+            .iter()
+            .find(|r| r.url.path().ends_with("/holds/settle"))
+            .unwrap();
+        let charge: serde_json::Value = serde_json::from_slice(&deduct.body).unwrap();
+        let sent = upstream.received_requests().await.unwrap().remove(0).body;
+        (charge["amount"].as_f64().unwrap(), sent)
+    }
+
+    // The upload estimates 10 seconds, but the provider reports a minute of
+    // audio: $0.006 upstream, $0.0078 at the `openai` margin
+    #[tokio::test]
+    async fn whisper_is_charged_on_the_duration_it_reports_not_the_upload_size() {
+        let (amount, sent) = charged(
+            upload("whisper/whisper-1", 160_000),
+            serde_json::json!({ "text": "hello", "duration": 60.0 }),
+        )
+        .await;
+
+        assert!((amount - 0.0078).abs() < 1e-12, "{amount}");
+        let sent = String::from_utf8_lossy(&sent);
+        assert!(sent.contains("verbose_json"), "whisper-1 is asked for its duration");
+        assert!(
+            !sent.contains("\r\n\r\ntext\r\n"),
+            "the caller's non-JSON format is not forwarded"
+        );
+    }
+
+    // 100,000 audio tokens at $3/M plus 1,000 output tokens at $5/M are
+    // $0.305 upstream, $0.3965 at the `openai` margin
+    #[tokio::test]
+    async fn gpt_4o_mini_transcribe_is_charged_on_the_tokens_it_reports() {
+        let (amount, sent) = charged(
+            upload("whisper/gpt-4o-mini-transcribe", 16_000),
+            serde_json::json!({
+                "text": "hello",
+                "usage": {
+                    "type": "tokens",
+                    "input_tokens": 100_000,
+                    "input_token_details": { "audio_tokens": 100_000, "text_tokens": 0 },
+                    "output_tokens": 1000,
+                    "total_tokens": 101_000
+                }
+            }),
+        )
+        .await;
+
+        assert!((amount - 0.3965).abs() < 1e-12, "{amount}");
+        assert!(!String::from_utf8_lossy(&sent).contains("verbose_json"));
+    }
+
+    #[tokio::test]
+    async fn managed_transcription_on_an_unpriced_model_is_refused_before_billing_or_the_provider() {
+        let (upstream, aether) = (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "text": "hello" })))
+            .expect(0)
+            .mount(&upstream)
+            .await;
+        Mock::given(path_regex(r"^/(credits|usage|entitlements)/"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&aether)
+            .await;
+        let mut server = server(&upstream, &aether);
+        server
+            .providers
+            .push(Box::new(crate::provider::deepgram::DeepgramProvider::new(
+                "deepgram".to_owned(),
+                SecretString::from("configured-key".to_owned()),
+                Some(upstream.uri()),
+            )));
+        let reports = Arc::new(Mutex::new(Vec::new()));
+
+        for model in ["whisper/whisper-large-v3", "deepgram/nova-2"] {
+            let err = server
+                .transcribe(upload(model, 16_000), &context(&reports))
+                .await
+                .unwrap_err();
+
+            assert!(matches!(err, crate::error::SttError::ModelNotPriced { .. }), "{err:?}");
+            assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        }
+        assert!(reports.lock().unwrap().is_empty());
     }
 }

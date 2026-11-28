@@ -112,6 +112,13 @@ components:
           maximum: 1
         max_tokens:
           type: integer
+          description: >-
+            Most tokens to generate. A managed request without one is given
+            the caller's tier limit (4096 when no tier limit applies), and
+            its spend check is estimated on it
+        max_completion_tokens:
+          type: integer
+          description: Alias of max_tokens (used when max_tokens is absent)
         stop:
           oneOf:
             - type: string
@@ -415,6 +422,10 @@ components:
                 type: string
         model:
           type: string
+          description: >-
+            Managed requests accept `text-embedding-3-small`,
+            `text-embedding-3-large`, and `text-embedding-ada-002`, each billed
+            at its published per-token price
         encoding_format:
           type: string
           enum: [float, base64]
@@ -465,6 +476,10 @@ components:
           type: string
         model:
           type: string
+          description: >-
+            Managed requests accept `gpt-image-1.5`, `gpt-image-1`,
+            `gpt-image-1-mini` (charged from reported token usage),
+            `dall-e-3`, and `dall-e-2` (charged per image)
         n:
           type: integer
           default: 1
@@ -538,7 +553,7 @@ components:
           type: string
           description: >-
             Provider-prefixed model id (e.g. `openai/gpt-image-1.5`). Managed
-            requests accept `gpt-image-1.5` and `gpt-image-1-mini`
+            requests accept `gpt-image-1.5`, `gpt-image-1`, and `gpt-image-1-mini`
         prompt:
           type: string
         "image[]":
@@ -583,6 +598,9 @@ components:
       properties:
         model:
           type: string
+          description: >-
+            Managed requests accept `tts-1`, `tts-1-hd`, and
+            `gpt-4o-mini-tts`, each billed per input character
         input:
           type: string
         voice:
@@ -853,6 +871,10 @@ paths:
                   description: Audio file (max 32 MiB)
                 model:
                   type: string
+                  description: >-
+                    Managed requests accept `whisper-1`, `gpt-4o-transcribe`,
+                    and `gpt-4o-mini-transcribe`, charged on the duration or
+                    token usage the provider reports
                 language:
                   type: string
                   description: ISO 639-1 language code
@@ -862,6 +884,9 @@ paths:
                   type: string
                   enum: [json, text, srt, verbose_json, vtt]
                   default: json
+                  description: >-
+                    Accepted for compatibility but not forwarded: the response
+                    is always `{ "text" }` JSON
                 temperature:
                   type: number
                   minimum: 0
@@ -964,6 +989,14 @@ paths:
                 $ref: "#/components/schemas/CallToolResponse"
         "401":
           description: Invalid API key
+        "402":
+          description: >-
+            The tool runs on Omni's credentials and requires managed billing
+            on a paid plan whose balance covers the call
+        "403":
+          description: Access denied, or the arguments name a URL that is not public
+        "503":
+          description: Billing is unavailable, so a paid tool cannot be charged
 
   /mcp/search:
     get:

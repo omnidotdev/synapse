@@ -9,6 +9,7 @@ mod entitlement_cache;
 mod guardrails;
 mod health;
 mod invalidate;
+mod mcp_billing;
 mod rate_limit;
 mod request_context;
 mod webhook;
@@ -67,6 +68,10 @@ impl Server {
         let mut embeddings_state = synapse_embeddings::build_server(&config)?;
         let mut imagegen_state = synapse_imagegen::build_server(&config)?;
         let mut llm_state = LlmState::from_config(config.llm).await?;
+
+        // Admits and charges MCP tools that run on Omni's credentials; without
+        // billing, priced tools are refused
+        let mut tool_billing: Option<Arc<dyn synapse_mcp::billing::ToolBilling>> = None;
 
         // Configure billing for all modalities when enabled
         if let Some(ref billing_config) = config.billing
@@ -154,7 +159,13 @@ impl Server {
 
             // Attach billing client for pre-request spend checks (LLM)
             let credit_client = spend_client()?;
-            llm_state.set_billing_client(credit_client, billing_config.spend_fail_modes());
+            llm_state.set_billing_client(credit_client);
+            if billing_config.wallet_fail_mode.is_some() {
+                tracing::warn!("billing.wallet_fail_mode is deprecated and ignored: managed spend always fails closed");
+            }
+
+            // Priced MCP tools are checked and charged like managed spend
+            tool_billing = Some(Arc::new(mcp_billing::AetherToolBilling::new(spend_client()?)));
 
             // Wire billing into STT
             {
@@ -171,7 +182,7 @@ impl Server {
                 };
                 let recorder = synapse_billing::UsageRecorder::new(recorder_client, meter_keys);
                 let stt = Arc::get_mut(&mut stt_state).expect("STT state not yet shared");
-                stt.set_billing_client(client, billing_config.spend_fail_modes(), margins.clone());
+                stt.set_billing_client(client, margins.clone());
                 stt.set_usage_recorder(recorder);
             }
 
@@ -190,7 +201,7 @@ impl Server {
                 };
                 let recorder = synapse_billing::UsageRecorder::new(recorder_client, meter_keys);
                 let tts = Arc::get_mut(&mut tts_state).expect("TTS state not yet shared");
-                tts.set_billing_client(client, billing_config.spend_fail_modes(), margins.clone());
+                tts.set_billing_client(client, margins.clone());
                 tts.set_usage_recorder(recorder);
             }
 
@@ -209,7 +220,7 @@ impl Server {
                 };
                 let recorder = synapse_billing::UsageRecorder::new(recorder_client, meter_keys);
                 let emb = Arc::get_mut(&mut embeddings_state).expect("embeddings state not yet shared");
-                emb.set_billing_client(client, billing_config.spend_fail_modes(), margins.clone());
+                emb.set_billing_client(client, margins.clone());
                 emb.set_usage_recorder(recorder);
             }
 
@@ -228,7 +239,7 @@ impl Server {
                 };
                 let recorder = synapse_billing::UsageRecorder::new(recorder_client, meter_keys);
                 let img = Arc::get_mut(&mut imagegen_state).expect("imagegen state not yet shared");
-                img.set_billing_client(client, billing_config.spend_fail_modes(), margins);
+                img.set_billing_client(client, margins);
                 img.set_usage_recorder(recorder);
             }
         }
@@ -247,7 +258,11 @@ impl Server {
             tracing::info!(ttl_seconds = cache_config.ttl_seconds, "response cache enabled");
         }
 
-        let mcp_state = Arc::new(McpState::new(&config.mcp).await?);
+        let mut mcp_state = McpState::new(&config.mcp).await?;
+        if let Some(billing) = tool_billing {
+            mcp_state = mcp_state.with_billing(billing);
+        }
+        let mcp_state = Arc::new(mcp_state);
 
         // Build base router with feature routes
         let mut app = Router::new();
@@ -331,9 +346,13 @@ impl Server {
         // Rate limiting
         if let Some(ref rl_config) = config.server.rate_limit {
             let limiter = Arc::new(synapse_ratelimit::create_request_limiter(rl_config)?);
+            let concurrency = rl_config
+                .max_concurrent_per_entity
+                .map(|max| Arc::new(rate_limit::ConcurrencyLimiter::new(max)));
             app = app.layer(axum::middleware::from_fn(move |req, next| {
                 let limiter = Arc::clone(&limiter);
-                async move { rate_limit::rate_limit_middleware_arc(limiter, req, next).await }
+                let concurrency = concurrency.clone();
+                async move { rate_limit::rate_limit_middleware_arc(limiter, concurrency, req, next).await }
             }));
         }
 

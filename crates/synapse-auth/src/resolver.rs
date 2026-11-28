@@ -195,6 +195,12 @@ impl ApiKeyResolver {
         Ok(resolved)
     }
 
+    /// Remove a cached key resolution by its SHA-256 hex digest, for a
+    /// caller that holds only the key's hash (the cache is keyed by it)
+    pub fn invalidate_hash(&self, key_hash: &str) {
+        self.cache.invalidate(&key_hash.trim().to_ascii_lowercase());
+    }
+
     /// Remove a cached key resolution (e.g. after revocation)
     pub fn invalidate(&self, raw_key: &str) {
         let cache_key = sha256_hex(raw_key);
@@ -213,4 +219,63 @@ fn sha256_hex(input: &str) -> String {
         write!(hex, "{byte:02x}").unwrap();
     }
     hex
+}
+
+#[cfg(test)]
+mod invalidation_tests {
+    use std::time::Duration;
+
+    use secrecy::SecretString;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::{ApiKeyResolver, sha256_hex};
+
+    async fn resolver(api: &MockServer) -> ApiKeyResolver {
+        Mock::given(method("POST"))
+            .and(path("/internal/resolve-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "userId": "usr_1", "workspaceId": null, "apiKeyId": "k1", "mode": "managed", "plan": "pro"
+            })))
+            .mount(api)
+            .await;
+        ApiKeyResolver::new(
+            api.uri().parse().unwrap(),
+            SecretString::from("secret".to_owned()),
+            Duration::from_secs(300),
+            100,
+            false,
+        )
+        .unwrap()
+    }
+
+    async fn lookups(api: &MockServer) -> usize {
+        api.received_requests().await.unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn a_key_invalidated_by_its_hash_is_resolved_again() {
+        let api = MockServer::start().await;
+        let resolver = resolver(&api).await;
+
+        resolver.resolve("synapse_k1").await.unwrap();
+        resolver.resolve("synapse_k1").await.unwrap();
+        assert_eq!(lookups(&api).await, 1, "the second resolve is served from the cache");
+
+        // synapse-api holds only the hash, possibly upper case
+        resolver.invalidate_hash(&sha256_hex("synapse_k1").to_ascii_uppercase());
+        resolver.resolve("synapse_k1").await.unwrap();
+        assert_eq!(lookups(&api).await, 2, "the invalidated key is looked up afresh");
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_hash_leaves_the_cache_alone() {
+        let api = MockServer::start().await;
+        let resolver = resolver(&api).await;
+
+        resolver.resolve("synapse_k1").await.unwrap();
+        resolver.invalidate_hash(&sha256_hex("synapse_other"));
+        resolver.resolve("synapse_k1").await.unwrap();
+        assert_eq!(lookups(&api).await, 1);
+    }
 }

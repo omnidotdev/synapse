@@ -22,25 +22,25 @@ impl AccessController {
 
     /// Check whether a tool call is allowed
     ///
-    /// Deny takes precedence over allow. If no rules are configured
-    /// for the server, all tools are accessible.
+    /// Deny by default: a tool is callable only when its server lists it in
+    /// `access.allow` and not in `access.deny`. Tool calls run on Omni's
+    /// servers and are not metered, so a server with no rules, or with an
+    /// empty allow list, exposes nothing
     pub fn check(&self, server_name: &str, tool_name: &str) -> Result<(), McpError> {
+        let denied = || McpError::AccessDenied {
+            tool: format!("{server_name}__{tool_name}"),
+        };
         let Some(access) = self.rules.get(server_name) else {
-            return Ok(());
+            return Err(denied());
         };
 
         // Deny list takes precedence
         if access.deny.iter().any(|d| d == tool_name) {
-            return Err(McpError::AccessDenied {
-                tool: format!("{server_name}__{tool_name}"),
-            });
+            return Err(denied());
         }
 
-        // If allow list is non-empty, tool must appear in it
-        if !access.allow.is_empty() && !access.allow.iter().any(|a| a == tool_name) {
-            return Err(McpError::AccessDenied {
-                tool: format!("{server_name}__{tool_name}"),
-            });
+        if !access.allow.iter().any(|a| a == tool_name) {
+            return Err(denied());
         }
 
         Ok(())
@@ -61,21 +61,21 @@ mod tests {
     }
 
     #[test]
-    fn no_rules_allows_everything() {
+    fn no_rules_denies_everything() {
         let ctrl = AccessController {
             rules: HashMap::default(),
         };
-        assert!(ctrl.check("srv", "any_tool").is_ok());
+        assert!(ctrl.check("srv", "any_tool").is_err());
     }
 
     #[test]
-    fn deny_blocks_tool() {
+    fn an_empty_allow_list_denies_everything() {
         let mut rules = std::collections::HashMap::new();
         rules.insert("srv".to_string(), config_with(vec![], vec!["blocked"]));
         let ctrl = AccessController { rules };
 
         assert!(ctrl.check("srv", "blocked").is_err());
-        assert!(ctrl.check("srv", "other").is_ok());
+        assert!(ctrl.check("srv", "other").is_err());
     }
 
     #[test]

@@ -12,8 +12,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const API_KEY: &str = "synapse_test_key";
 
 /// Credits endpoints for the creator test entity
-const CREDITS_CHECK: &str = "/credits/creator/user/u1/check";
-const CREDITS_DEDUCT: &str = "/credits/creator/user/u1/deduct";
+const CREDITS_HOLD: &str = "/credits/creator/user/u1/holds";
+const CREDITS_DEDUCT: &str = "/credits/creator/user/u1/holds/settle";
 
 fn image(bytes: &[u8], file_name: &str) -> Part {
     Part::bytes(bytes.to_vec())
@@ -227,10 +227,10 @@ async fn managed_edit_is_credit_checked_then_charged_from_reported_usage() {
     let mock = MockLlm::start().await.unwrap();
     let api = mock_api(creator_key("managed", serde_json::json!([]))).await;
     let aether = mock_aether().await;
-    Mock::given(method("GET"))
-        .and(path(CREDITS_CHECK))
+    Mock::given(method("POST"))
+        .and(path(CREDITS_HOLD))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "sufficient": true, "balance": 10.0 })),
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 10.0 })),
         )
         .expect(1)
         .mount(&aether)
@@ -261,10 +261,12 @@ async fn out_of_credits_edit_is_refused_with_402_before_the_provider() {
     let mock = MockLlm::start().await.unwrap();
     let api = mock_api(creator_key("managed", serde_json::json!([]))).await;
     let aether = mock_aether().await;
-    Mock::given(method("GET"))
-        .and(path(CREDITS_CHECK))
+    Mock::given(method("POST"))
+        .and(path(CREDITS_HOLD))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "sufficient": false, "balance": 0.01 })),
+            ResponseTemplate::new(402).set_body_json(
+                serde_json::json!({ "error": "Insufficient credits", "balance": 0.01, "available": 0.01 }),
+            ),
         )
         .expect(1)
         .mount(&aether)
@@ -301,11 +303,13 @@ async fn a_free_account_is_refused_with_payment_required_before_the_provider() {
         .expect(1)
         .mount(&aether)
         .await;
-    Mock::given(path_regex(r"^/credits/creator/user/u1/(check|deduct)$"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(0)
-        .mount(&aether)
-        .await;
+    Mock::given(path_regex(
+        r"^/credits/creator/user/u1/(check|deduct|holds|holds/settle)$",
+    ))
+    .respond_with(ResponseTemplate::new(200))
+    .expect(0)
+    .mount(&aether)
+    .await;
     let server = billed_server(&mock, &api, &aether).await;
 
     let resp = send_edit(&server, edit_form("mock/gpt-image-1.5")).await;

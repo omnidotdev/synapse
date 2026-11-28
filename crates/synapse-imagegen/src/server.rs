@@ -1,9 +1,9 @@
 use secrecy::SecretString;
-use synapse_config::{FailMode, ImageGenProviderConfig, ImageGenProviderType, SpendFailModes};
+use synapse_config::{ImageGenProviderConfig, ImageGenProviderType};
 use synapse_core::RequestContext;
 
 #[cfg(feature = "billing")]
-use crate::pricing::{EstimateInput, GptImagePrice, gpt_image_price};
+use crate::pricing::{EstimateInput, GptImagePrice, gpt_image_price, per_image_price};
 use crate::{
     edit::ImageEditRequest,
     error::ImageGenError,
@@ -20,10 +20,6 @@ pub struct Server {
     /// Billing client for pre-request credit checks
     #[cfg(feature = "billing")]
     billing_client: Option<synapse_billing::AetherClient>,
-    /// Behavior when billing service is unreachable during a spend check, by
-    /// where the request's spend is charged
-    #[cfg(feature = "billing")]
-    billing_fail_mode: SpendFailModes,
     #[cfg(feature = "billing")]
     margins: synapse_core::MarginPolicy,
 }
@@ -41,14 +37,8 @@ impl Server {
     ///
     /// Must be called before the server is shared with handlers.
     #[cfg(feature = "billing")]
-    pub fn set_billing_client(
-        &mut self,
-        client: synapse_billing::AetherClient,
-        fail_modes: SpendFailModes,
-        margins: synapse_core::MarginPolicy,
-    ) {
+    pub fn set_billing_client(&mut self, client: synapse_billing::AetherClient, margins: synapse_core::MarginPolicy) {
         self.billing_client = Some(client);
-        self.billing_fail_mode = fail_modes;
         self.margins = margins;
     }
 
@@ -87,7 +77,9 @@ impl Server {
     ///
     /// Routes to a provider based on the model name in the request.
     /// Model format: "provider/model" (e.g. "openai/dall-e-3").
-    /// If no provider prefix, uses the first configured provider.
+    /// If no provider prefix, uses the first configured provider. A managed
+    /// request is priced from the model's published rates and refused when
+    /// the model has none, like [`Self::edit`]
     pub async fn generate(
         &self,
         request: &ImageRequest,
@@ -97,21 +89,39 @@ impl Server {
         let mut context = context.clone();
         resolve_byok_key(&mut context, provider.key_provider())?;
 
-        // Pre-request spend check for managed billing
+        // A managed generation is priced, or refused, before the provider is
+        // called
         #[cfg(feature = "billing")]
-        {
-            let estimated_cost = self.charge(&context, provider.key_provider(), Self::estimate_image_cost(request));
-            if estimated_cost > 0.0 {
-                self.check_spend(&context, estimated_cost).await?;
+        let managed = Self::managed_generation_estimate(&context, provider.name(), request)?;
+        #[cfg(feature = "billing")]
+        let held = match managed {
+            Some((_, estimate)) => {
+                self.reserve_spend(
+                    &context,
+                    self.charge(&context, provider.key_provider(), estimate),
+                    "image_generation",
+                )
+                .await?
             }
-        }
+            None => None,
+        };
 
-        let response = provider.generate(request, &context).await?;
+        let response = match provider.generate(request, &context).await {
+            Ok(response) => response,
+            Err(e) => {
+                // Nothing was served, so the reservation is freed uncharged
+                #[cfg(feature = "billing")]
+                if let Some(reservation) = held {
+                    reservation.release();
+                }
+                return Err(e);
+            }
+        };
 
         // Post-request billing: record usage and charge the actual cost
         #[cfg(feature = "billing")]
         {
-            let base_cost = Self::generation_cost(request, &response);
+            let base_cost = managed.map_or(0.0, |(price, estimate)| price.served_usd(estimate, &response));
             let billed = Billed {
                 provider_name: provider.name(),
                 vendor: provider.key_provider(),
@@ -122,7 +132,7 @@ impl Server {
                 request_id: uuid::Uuid::new_v4().to_string(),
             };
             self.record_usage(&context, &billed);
-            self.settle_spend(&context, &billed).await;
+            self.settle_spend(&context, held, &billed).await;
             self.report_usage(&context, &billed);
         }
 
@@ -147,12 +157,29 @@ impl Server {
         #[cfg(feature = "billing")]
         let managed = Self::managed_edit_estimate(&context, provider.name(), request)?;
         #[cfg(feature = "billing")]
-        if let Some((_, estimate)) = managed {
-            self.check_spend(&context, self.charge(&context, provider.key_provider(), estimate))
-                .await?;
-        }
+        let held = match managed {
+            Some((_, estimate)) => {
+                self.reserve_spend(
+                    &context,
+                    self.charge(&context, provider.key_provider(), estimate),
+                    "image_edit",
+                )
+                .await?
+            }
+            None => None,
+        };
 
-        let response = provider.edit(request, &context).await?;
+        let response = match provider.edit(request, &context).await {
+            Ok(response) => response,
+            Err(e) => {
+                // Nothing was served, so the reservation is freed uncharged
+                #[cfg(feature = "billing")]
+                if let Some(reservation) = held {
+                    reservation.release();
+                }
+                return Err(e);
+            }
+        };
 
         #[cfg(feature = "billing")]
         {
@@ -169,7 +196,7 @@ impl Server {
                 request_id: uuid::Uuid::new_v4().to_string(),
             };
             self.record_usage(&context, &billed);
-            self.settle_spend(&context, &billed).await;
+            self.settle_spend(&context, held, &billed).await;
             self.report_usage(&context, &billed);
         }
 
@@ -214,14 +241,33 @@ impl Server {
         Ok(Some((price, estimate)))
     }
 
-    /// Estimate the cost of an image generation request
+    /// Price and upstream cost estimate of a managed generation (`None` when
+    /// the request is not managed, so nothing is charged)
     ///
-    /// GPT Image models use their published prices; other models fall back
-    /// to a flat per-size table
+    /// GPT Image models are estimated from their published per-image table
+    /// and charged from reported token usage; DALL-E models are charged their
+    /// flat per-image price
+    ///
+    /// # Errors
+    ///
+    /// Returns `ModelNotPriced` for a managed request whose model has no
+    /// published price: serving it on Omni's key would bill nothing
     #[cfg(feature = "billing")]
-    fn estimate_image_cost(request: &ImageRequest) -> f64 {
-        if let Some(price) = gpt_image_price(bare_model(&request.model)) {
-            return price.estimate_usd(&EstimateInput {
+    fn managed_generation_estimate(
+        context: &RequestContext,
+        provider_name: &str,
+        request: &ImageRequest,
+    ) -> crate::error::Result<Option<(GenerationPrice, f64)>> {
+        let Some(identity) = context.billing_identity.as_ref() else {
+            return Ok(None);
+        };
+        if identity.mode != synapse_core::BillingMode::Managed {
+            return Ok(None);
+        }
+
+        let model = bare_model(&request.model);
+        if let Some(price) = gpt_image_price(model) {
+            let estimate = price.estimate_usd(&EstimateInput {
                 quality: Some(&request.quality),
                 size: Some(&request.size),
                 n: request.n,
@@ -229,93 +275,66 @@ impl Server {
                 high_fidelity: false,
                 prompt_chars: request.prompt.chars().count(),
             });
+            return Ok(Some((GenerationPrice::GptImage(price), estimate)));
         }
 
-        // Base cost per image varies by size and quality
-        #[allow(clippy::match_same_arms)]
-        let per_image = match (request.size.as_str(), request.quality.as_str()) {
-            ("1024x1024", "hd") => 0.080,
-            ("1024x1792" | "1792x1024", "hd") => 0.120,
-            ("1024x1792" | "1792x1024", _) => 0.080,
-            ("512x512", _) => 0.018,
-            ("256x256", _) => 0.016,
-            _ => 0.040,
-        };
-        per_image * f64::from(request.n)
+        let per_image =
+            per_image_price(model, &request.size, &request.quality).ok_or_else(|| ImageGenError::ModelNotPriced {
+                model: format!("{provider_name}/{model}"),
+            })?;
+        Ok(Some((GenerationPrice::PerImage, per_image * f64::from(request.n))))
     }
 
-    /// Upstream cost of a served generation: the reported token usage for a
-    /// GPT Image model, else the estimate
+    /// Reserve the estimated cost before serving: a hold on the credit
+    /// wallet, or a check of the product's included allowance
+    ///
+    /// Fails closed: a managed request is refused when billing cannot be
+    /// reached, since its reservation is the only bound on its spend
     #[cfg(feature = "billing")]
-    fn generation_cost(request: &ImageRequest, response: &ImageResponse) -> f64 {
-        match (gpt_image_price(bare_model(&request.model)), response.usage.as_ref()) {
-            (Some(price), Some(usage)) => price.usage_usd(usage),
-            _ => Self::estimate_image_cost(request),
-        }
-    }
-
-    /// Check that the estimated cost is covered: by the credit wallet, or by
-    /// the product's included allowance when it includes AI in its tier
-    #[cfg(feature = "billing")]
-    async fn check_spend(&self, context: &RequestContext, estimated_cost: f64) -> crate::error::Result<()> {
+    async fn reserve_spend(
+        &self,
+        context: &RequestContext,
+        estimated_cost: f64,
+        reference_type: &str,
+    ) -> crate::error::Result<Option<synapse_billing::Reservation>> {
         let Some(ref client) = self.billing_client else {
-            return Ok(());
+            return Ok(None);
         };
 
         let Some(ref identity) = context.billing_identity else {
-            return Ok(());
+            return Ok(None);
         };
 
         if identity.mode != synapse_core::BillingMode::Managed {
-            return Ok(());
+            return Ok(None);
         }
 
         match client
-            .check_spend(
+            .reserve_spend(
                 &identity.app_id,
                 &identity.entity_type,
                 &identity.entity_id,
                 estimated_cost,
+                false,
+                reference_type,
             )
             .await
         {
-            Ok(synapse_billing::SpendCheck::Allowed) => Ok(()),
-            Ok(synapse_billing::SpendCheck::InsufficientCredits { balance }) => {
-                Err(ImageGenError::InsufficientCredits(format!(
-                    "estimated cost ${estimated_cost:.4} exceeds available balance ${balance:.4}"
-                )))
-            }
-            Ok(synapse_billing::SpendCheck::AllowanceExhausted) => Err(ImageGenError::AllowanceExhausted),
+            Ok(synapse_billing::Reserve::Reserved(reservation)) => Ok(Some(*reservation)),
+            Ok(synapse_billing::Reserve::InsufficientCredits { balance }) => Err(ImageGenError::InsufficientCredits(
+                format!("estimated cost ${estimated_cost:.4} exceeds available balance ${balance:.4}"),
+            )),
+            Ok(synapse_billing::Reserve::AllowanceExhausted) => Err(ImageGenError::AllowanceExhausted),
             // A free account that never bought credits may not spend the wallet
-            Ok(synapse_billing::SpendCheck::PaymentRequired) => Err(ImageGenError::PaymentRequired),
-            // A wallet-billed request follows `wallet_fail_mode` (closed by
-            // default): its balance is the only bound on its spend
-            Err(e) => match self.billing_fail_mode.for_spend(client.bills_wallet(&identity.app_id)) {
-                FailMode::Degraded => {
-                    tracing::error!(
-                        error = %e,
-                        entity_id = %identity.entity_id,
-                        "spend check failed, allowing image request (degraded mode)"
-                    );
-                    Ok(())
-                }
-                FailMode::Open => {
-                    tracing::warn!(
-                        error = %e,
-                        entity_id = %identity.entity_id,
-                        "spend check failed, allowing image request (fail-open mode)"
-                    );
-                    Ok(())
-                }
-                FailMode::Closed => {
-                    tracing::error!(
-                        error = %e,
-                        entity_id = %identity.entity_id,
-                        "spend check failed, rejecting image request (fail-closed mode)"
-                    );
-                    Err(ImageGenError::BillingUnavailable)
-                }
-            },
+            Ok(synapse_billing::Reserve::PaymentRequired) => Err(ImageGenError::PaymentRequired),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    entity_id = %identity.entity_id,
+                    "spend reservation failed, refusing managed image request (fail closed)"
+                );
+                Err(ImageGenError::BillingUnavailable)
+            }
         }
     }
 
@@ -347,46 +366,22 @@ impl Server {
         });
     }
 
-    /// Charge the actual cost of a served request to the credit wallet, or to
-    /// the product's included allowance
+    /// Settle the reservation at the actual cost of the served request
     #[cfg(feature = "billing")]
-    async fn settle_spend(&self, context: &RequestContext, billed: &Billed<'_>) {
-        let Some(ref client) = self.billing_client else {
-            return;
-        };
-
-        let Some(ref identity) = context.billing_identity else {
-            return;
-        };
-
-        if identity.mode != synapse_core::BillingMode::Managed {
-            return;
-        }
-
-        let actual_cost = self.charge(context, billed.vendor, billed.base_cost);
-
-        if actual_cost <= 0.0 {
-            return;
-        }
-
-        let charge = synapse_billing::SpendCharge {
-            amount_usd: actual_cost,
-            description: format!("{}/{}", billed.provider_name, bare_model(billed.model)),
-            idempotency_key: billed.request_id.clone(),
-            reference_type: billed.modality.as_str().to_owned(),
-        };
-
-        if let Err(e) = client
-            .settle_spend(&identity.app_id, &identity.entity_type, &identity.entity_id, &charge)
-            .await
-        {
-            tracing::warn!(
-                error = %e,
-                entity_id = %identity.entity_id,
-                cost = actual_cost,
-                reference_type = billed.modality.as_str(),
-                "failed to charge usage after image request"
-            );
+    async fn settle_spend(
+        &self,
+        context: &RequestContext,
+        held: Option<synapse_billing::Reservation>,
+        billed: &Billed<'_>,
+    ) {
+        if let Some(reservation) = held {
+            let actual_cost = self.charge(context, billed.vendor, billed.base_cost);
+            reservation
+                .settle(
+                    actual_cost.max(0.0),
+                    &format!("{}/{}", billed.provider_name, bare_model(billed.model)),
+                )
+                .await;
         }
     }
 
@@ -427,6 +422,28 @@ struct Billed<'a> {
     /// Kind of usage, also the charge's reference type (e.g. `image_edit`)
     modality: synapse_core::Modality,
     request_id: String,
+}
+
+/// How a managed generation's served cost is found
+#[cfg(feature = "billing")]
+#[derive(Debug, Clone, Copy)]
+enum GenerationPrice {
+    /// A GPT Image model, charged from the token usage the provider reports
+    GptImage(&'static GptImagePrice),
+    /// A flat per-image price, charged as estimated
+    PerImage,
+}
+
+#[cfg(feature = "billing")]
+impl GenerationPrice {
+    /// Upstream cost of a served generation: the reported token usage for a
+    /// GPT Image model, else the estimate
+    fn served_usd(self, estimate: f64, response: &ImageResponse) -> f64 {
+        match (self, response.usage.as_ref()) {
+            (Self::GptImage(price), Some(usage)) => price.usage_usd(usage),
+            _ => estimate,
+        }
+    }
 }
 
 /// Model id without its "provider/" prefix
@@ -509,7 +526,6 @@ impl<'a> ImageGenServerBuilder<'a> {
             #[cfg(feature = "billing")]
             billing_client: None,
             #[cfg(feature = "billing")]
-            billing_fail_mode: SpendFailModes::default(),
             #[cfg(feature = "billing")]
             margins: synapse_core::MarginPolicy::default(),
         })
@@ -530,7 +546,6 @@ mod spend_tests {
     use axum::body::Bytes;
     use secrecy::SecretString;
     use synapse_billing::{AetherClient, SpendPolicy};
-    use synapse_config::FailMode;
     use synapse_core::{BillingIdentity, BillingMode, MarginPolicy, RequestContext};
     use wiremock::matchers::{header, method, path, path_regex, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -560,7 +575,6 @@ mod spend_tests {
             ))],
             usage_recorder: None,
             billing_client: Some(client),
-            billing_fail_mode: synapse_config::SpendFailModes::uniform(FailMode::Degraded),
             margins: MarginPolicy::default(),
         }
     }
@@ -577,8 +591,9 @@ mod spend_tests {
         ctx
     }
 
+    /// One standard 1024x1024 DALL-E 3 image, a flat $0.04 upstream
     fn request() -> ImageRequest {
-        serde_json::from_value(serde_json::json!({ "prompt": "a receipt", "model": "openai/gpt-image-1" })).unwrap()
+        serde_json::from_value(serde_json::json!({ "prompt": "a receipt", "model": "openai/dall-e-3" })).unwrap()
     }
 
     async fn forbid_wallet(aether: &MockServer) {
@@ -665,24 +680,18 @@ mod spend_tests {
     }
 
     #[tokio::test]
-    async fn an_unreachable_wallet_check_fails_closed_while_allowance_stays_degraded() {
-        // Production posture: a degraded general fail mode, the wallet closed
-        let fail_modes = synapse_config::SpendFailModes {
-            default: FailMode::Degraded,
-            wallet: FailMode::Closed,
-        };
-
+    async fn an_unreachable_billing_service_refuses_every_managed_request() {
+        // Wallet and included allowance alike: managed spend never runs
+        // without its reservation
         let (provider, aether) = (MockServer::start().await, MockServer::start().await);
         mount_provider(&provider, 0).await;
-        Mock::given(method("GET"))
-            .and(path("/credits/creator/user/u1/check"))
+        Mock::given(method("POST"))
+            .and(path("/credits/creator/user/u1/holds"))
             .respond_with(ResponseTemplate::new(503))
             .mount(&aether)
             .await;
-        let mut wallet_server = server(&provider, &aether);
-        wallet_server.billing_fail_mode = fail_modes.clone();
 
-        let err = wallet_server
+        let err = server(&provider, &aether)
             .generate(&request(), &context("creator", BillingMode::Managed))
             .await
             .unwrap_err();
@@ -691,22 +700,20 @@ mod spend_tests {
         assert_eq!(err.status_code(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
 
         let (provider, aether) = (MockServer::start().await, MockServer::start().await);
-        mount_provider(&provider, 1).await;
+        mount_provider(&provider, 0).await;
         forbid_wallet(&aether).await;
         Mock::given(method("GET"))
             .and(path("/usage/myfi/organization/org_1/ai_credits/check"))
             .respond_with(ResponseTemplate::new(503))
             .mount(&aether)
             .await;
-        Mock::given(method("POST"))
-            .and(path("/usage/myfi/organization/org_1/ai_credits/record"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "eventId": "e" })))
-            .mount(&aether)
-            .await;
-        let mut allowance_server = server(&provider, &aether);
-        allowance_server.billing_fail_mode = fail_modes;
 
-        allowance_server.generate(&request(), &myfi_context()).await.unwrap();
+        let err = server(&provider, &aether)
+            .generate(&request(), &myfi_context())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ImageGenError::BillingUnavailable));
     }
 
     #[tokio::test]
@@ -730,7 +737,7 @@ mod spend_tests {
             .mount(&aether)
             .await;
         // Free grants in the wallet must not make it spendable
-        Mock::given(path_regex(r"^/credits/.+/(check|deduct)$"))
+        Mock::given(path_regex(r"^/credits/.+/(check|deduct|holds|holds/settle)$"))
             .respond_with(ResponseTemplate::new(200))
             .expect(0)
             .mount(&aether)
@@ -755,11 +762,11 @@ mod spend_tests {
     async fn wallet_shortfall_is_refused_with_402_before_the_provider_is_called() {
         let (provider, aether) = (MockServer::start().await, MockServer::start().await);
         mount_provider(&provider, 0).await;
-        Mock::given(method("GET"))
-            .and(path("/credits/creator/user/u1/check"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "sufficient": false, "balance": 0.01 })),
-            )
+        Mock::given(method("POST"))
+            .and(path("/credits/creator/user/u1/holds"))
+            .respond_with(ResponseTemplate::new(402).set_body_json(
+                serde_json::json!({ "error": "Insufficient credits", "balance": 0.01, "available": 0.01 }),
+            ))
             .expect(1)
             .mount(&aether)
             .await;
@@ -849,16 +856,16 @@ mod spend_tests {
             .expect(1)
             .mount(&provider)
             .await;
-        Mock::given(method("GET"))
-            .and(path("/credits/creator/user/u1/check"))
+        Mock::given(method("POST"))
+            .and(path("/credits/creator/user/u1/holds"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "sufficient": true, "balance": 5.0 })),
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 5.0 })),
             )
             .expect(1)
             .mount(&aether)
             .await;
         Mock::given(method("POST"))
-            .and(path("/credits/creator/user/u1/deduct"))
+            .and(path("/credits/creator/user/u1/holds/settle"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
                 "amount": 0.2561,
                 "referenceType": "image_generation",
@@ -880,6 +887,117 @@ mod spend_tests {
             .unwrap();
 
         assert_eq!(response.usage.unwrap().output_tokens, 4000);
+    }
+
+    #[tokio::test]
+    async fn managed_generation_for_an_unpriced_model_is_refused_before_billing_or_the_provider() {
+        let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+        mount_provider(&provider, 0).await;
+        Mock::given(path_regex(r"^/(credits|usage)/"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&aether)
+            .await;
+        let request: ImageRequest =
+            serde_json::from_value(serde_json::json!({ "prompt": "a fox", "model": "openai/gpt-image-9" })).unwrap();
+
+        let err = server(&provider, &aether)
+            .generate(&request, &context("creator", BillingMode::Managed))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ImageGenError::ModelNotPriced { .. }));
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn byok_generation_for_an_unpriced_model_is_served_uncharged() {
+        let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+        mount_provider(&provider, 1).await;
+        Mock::given(path_regex(r"^/(credits|usage)/"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&aether)
+            .await;
+        let request: ImageRequest =
+            serde_json::from_value(serde_json::json!({ "prompt": "a fox", "model": "openai/gpt-image-9" })).unwrap();
+        let mut ctx = context("creator", BillingMode::Byok);
+        ctx.provider_keys
+            .insert("openai".to_owned(), SecretString::from("sk-user-own".to_owned()));
+
+        server(&provider, &aether).generate(&request, &ctx).await.unwrap();
+    }
+
+    async fn expect_wallet_charge(aether: &MockServer, amount: f64, description: &str) {
+        Mock::given(method("POST"))
+            .and(path("/credits/creator/user/u1/holds"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 5.0 })),
+            )
+            .expect(1)
+            .mount(aether)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/credits/creator/user/u1/holds/settle"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "amount": amount,
+                "referenceType": "image_generation",
+                "description": description
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "success": true })))
+            .expect(1)
+            .mount(aether)
+            .await;
+    }
+
+    // 4,000 output tokens at gpt-image-1's $40/M plus 10 text input tokens at
+    // $5/M is $0.16005 upstream, $0.3201 at the 2.0 product margin
+    #[tokio::test]
+    async fn gpt_image_1_generation_is_charged_from_reported_usage() {
+        let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("POST"))
+            .and(path("/v1/images/generations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "created": 1,
+                "data": [{ "b64_json": "aW1n" }],
+                "usage": {
+                    "input_tokens": 10,
+                    "input_tokens_details": { "image_tokens": 0, "text_tokens": 10 },
+                    "output_tokens": 4000,
+                    "total_tokens": 4010
+                }
+            })))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        expect_wallet_charge(&aether, 0.3201, "openai/gpt-image-1").await;
+        let request: ImageRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "a fox", "model": "openai/gpt-image-1", "quality": "high"
+        }))
+        .unwrap();
+
+        server(&provider, &aether)
+            .generate(&request, &context("creator", BillingMode::Managed))
+            .await
+            .unwrap();
+    }
+
+    // Two 512x512 DALL-E 2 images at $0.018 each are $0.036 upstream, $0.072
+    // at the 2.0 product margin
+    #[tokio::test]
+    async fn dall_e_generation_is_charged_its_per_image_price() {
+        let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+        mount_provider(&provider, 1).await;
+        expect_wallet_charge(&aether, 0.072, "openai/dall-e-2").await;
+        let request: ImageRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "a fox", "model": "openai/dall-e-2", "size": "512x512", "n": 2
+        }))
+        .unwrap();
+
+        server(&provider, &aether)
+            .generate(&request, &context("creator", BillingMode::Managed))
+            .await
+            .unwrap();
     }
 
     fn edit_request(model: &str) -> ImageEditRequest {

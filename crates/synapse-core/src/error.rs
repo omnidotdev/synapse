@@ -24,3 +24,8 @@ pub const PAYMENT_REQUIRED_ERROR_TYPE: &str = "payment_required";
 /// not a paying customer (a free tier that has never bought credits)
 pub const PAYMENT_REQUIRED_MESSAGE: &str =
     "AI generation uses Omni credits. Buy credits or upgrade your plan to start.";
+
+/// User-safe message for a managed request refused because its spend could
+/// not be reserved (billing unreachable), so it was never run
+pub const BILLING_UNAVAILABLE_MESSAGE: &str =
+    "AI is temporarily unavailable. Nothing was charged; try again in a few minutes.";

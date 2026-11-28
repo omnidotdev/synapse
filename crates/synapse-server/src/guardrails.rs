@@ -118,13 +118,24 @@ pub async fn guardrails_middleware(engine: Arc<GuardrailEngine>, request: Reques
 /// Clamp the `max_tokens` field in the request body to the tier limit
 ///
 /// If the requested `max_tokens` exceeds the plan limit, silently cap it.
-/// This is friendlier than rejecting the request outright for output tokens
+/// This is friendlier than rejecting the request outright for output tokens.
+/// A request that sets no output limit gets the tier limit as its
+/// `max_tokens`: left unset, an `OpenAI`-format request's output is bounded
+/// only by the model, so neither the tier cap nor the spend check (which
+/// estimates on `max_tokens`) would bound it
 fn clamp_max_tokens(bytes: &[u8], limit: usize) -> Vec<u8> {
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return bytes.to_vec();
     };
 
     let mut modified = false;
+
+    let unset = |field: &str| value.get(field).is_none_or(serde_json::Value::is_null);
+    if value.is_object() && unset("max_tokens") && unset("max_completion_tokens") {
+        value["max_tokens"] = serde_json::Value::Number(serde_json::Number::from(limit));
+        modified = true;
+        tracing::debug!(limit, "set output token limit on a request without one");
+    }
 
     // OpenAI format: `max_tokens` or `max_completion_tokens`
     // Anthropic format: `max_tokens` (same field, handled here)
@@ -260,6 +271,32 @@ mod tests {
         let result = clamp_max_tokens(&bytes, 32768);
         let parsed: serde_json::Value = serde_json::from_slice(&result).unwrap();
         assert_eq!(parsed["max_completion_tokens"], 32768);
+    }
+
+    #[test]
+    fn a_request_without_an_output_limit_gets_the_tier_limit() {
+        let body = serde_json::json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let result = clamp_max_tokens(&bytes, 1024);
+        let parsed: serde_json::Value = serde_json::from_slice(&result).unwrap();
+        assert_eq!(parsed["max_tokens"], 1024);
+    }
+
+    #[test]
+    fn a_request_with_max_completion_tokens_is_not_given_max_tokens() {
+        let body = serde_json::json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_completion_tokens": 500
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let result = clamp_max_tokens(&bytes, 1024);
+        let parsed: serde_json::Value = serde_json::from_slice(&result).unwrap();
+        assert!(parsed.get("max_tokens").is_none());
+        assert_eq!(parsed["max_completion_tokens"], 500);
     }
 
     #[test]

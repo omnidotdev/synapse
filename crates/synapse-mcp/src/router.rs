@@ -90,6 +90,7 @@ enum ContentBlock {
 
 async fn call_tool(
     State(state): State<Arc<McpState>>,
+    identity: Option<axum::Extension<synapse_core::BillingIdentity>>,
     Json(req): Json<CallToolRequest>,
 ) -> Result<Json<CallToolResponse>, McpErrorResponse> {
     // Parse and validate the qualified tool name
@@ -99,8 +100,27 @@ async fn call_tool(
     // Check access control
     state.access.check(server_name, tool_name)?;
 
-    // Execute the tool call
-    let result = state.downstream.call_tool(&req.name, req.arguments).await?;
+    // Refuse internal URLs, and priced tools to callers who cannot pay
+    let identity = identity.map(|axum::Extension(identity)| identity);
+    let charge = state
+        .admit_call(server_name, &req.name, req.arguments.as_ref(), identity.as_ref())
+        .await?;
+
+    // Execute the tool call. A call that never reached the server frees its
+    // reservation; the upstream was spent once the server answered, even
+    // with a tool error, so that is charged
+    let result = match state.downstream.call_tool(&req.name, req.arguments).await {
+        Ok(result) => result,
+        Err(e) => {
+            if let Some(charge) = charge {
+                charge.unserved();
+            }
+            return Err(e.into());
+        }
+    };
+    if let Some(charge) = charge {
+        charge.served().await;
+    }
 
     // Convert rmcp content to our API format
     let content = result

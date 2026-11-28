@@ -7,8 +7,6 @@ use std::time::Instant;
 
 use futures_util::{Stream, StreamExt};
 use secrecy::SecretString;
-#[cfg(feature = "billing")]
-use synapse_config::{FailMode, SpendFailModes};
 use synapse_config::{FailoverConfig, LlmConfig, LlmProviderType, RoutingConfig};
 use synapse_core::RequestContext;
 use synapse_routing::{FeedbackTracker, ModelRegistry, RequestFeedback, StrategyRegistry};
@@ -27,6 +25,14 @@ pub(crate) const ROUTING_CLASSES: &[&str] = &["auto", "fast", "best", "cheap"];
 
 /// A stream of completion events
 pub(crate) type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, LlmError>> + Send>>;
+
+/// A managed request's reserved spend and the tab its billed attempts add to,
+/// settled once it is served or released when it is not (nothing without the
+/// billing feature)
+#[cfg(feature = "billing")]
+type Held = Option<(synapse_billing::Reservation, crate::tab::SpendTab)>;
+#[cfg(not(feature = "billing"))]
+type Held = ();
 
 /// The provider and model that served a request
 ///
@@ -89,10 +95,6 @@ pub(crate) struct LlmStateInner {
     /// Billing client for pre-request credit checks (billing feature only)
     #[cfg(feature = "billing")]
     pub(crate) billing_client: Option<synapse_billing::AetherClient>,
-    /// Behavior when billing service is unreachable during a spend check,
-    /// by where the request's spend is charged
-    #[cfg(feature = "billing")]
-    pub(crate) billing_fail_mode: SpendFailModes,
     /// Response cache (cache feature only)
     #[cfg(feature = "cache")]
     pub(crate) response_cache: Option<synapse_cache::ResponseCache>,
@@ -105,8 +107,23 @@ impl LlmState {
     /// # Errors
     ///
     /// Returns an error if model resolution or all provider attempts fail
-    #[allow(clippy::cognitive_complexity)]
     pub async fn complete(
+        &self,
+        request: CompletionRequest,
+        context: RequestContext,
+    ) -> Result<CompletionResponse, LlmError> {
+        // Served on its own task, so a caller that disconnects mid-call cannot
+        // cancel it between the provider call and its settlement: the
+        // provider bills Omni for the work either way, so the request is
+        // always charged what it actually used
+        let this = self.clone();
+        tokio::spawn(async move { this.complete_detached(request, context).await })
+            .await
+            .map_err(|e| LlmError::Internal(anyhow::anyhow!("completion task failed: {e}")))?
+    }
+
+    #[allow(clippy::cognitive_complexity)]
+    async fn complete_detached(
         &self,
         #[cfg_attr(not(feature = "billing"), allow(unused_mut))] mut request: CompletionRequest,
         mut context: RequestContext,
@@ -121,18 +138,18 @@ impl LlmState {
         // Resolve API key based on billing mode
         self.resolve_api_key_for_request(&mut context, &provider_name)?;
 
-        // Pre-request spend check for managed billing (the credit wallet, or
-        // the product's included allowance), priced on the most expensive
-        // model that may serve the request (a managed request for an unpriced
-        // model is refused here)
+        // Pre-request spend reservation for managed billing (a hold on the
+        // credit wallet, or a check of the product's included allowance),
+        // priced on the most expensive model that may serve the request (a
+        // managed request for an unpriced model is refused here)
         #[cfg(feature = "billing")]
-        {
+        let held: Held = {
+            bound_managed_output(&mut request, &context);
             let stages = self.serving_candidates(&context, &provider_name, &model_id, explicit_provider, false);
-            if let Some(cost) = self.estimate_request_cost(&context, &stages, &request)? {
-                let on_free_model = self.served_only_by_free_model(&context, &stages);
-                self.check_spend(&context, cost, on_free_model).await?;
-            }
-        }
+            self.admit_managed(&mut context, &stages, &request).await?
+        };
+        #[cfg(not(feature = "billing"))]
+        let held: Held = ();
 
         // The cache is consulted only after every check a live request gets
         // (auth and entitlements in middleware, provider and key resolution,
@@ -156,10 +173,11 @@ impl LlmState {
                         );
                         // Bill on the model that produced the cached response
                         if let Some(ref mut usage) = response.usage {
-                            self.record_served_usage(&context, &cached.provider, &cached.model, usage)
-                                .await;
+                            self.record_served_usage(&context, &cached.provider, &cached.model, usage);
                             usage.cost = self.request_cost(&context, &cached.provider, &cached.model, usage);
                         }
+                        self.settle_served(&context, held, &cached.provider, &cached.model)
+                            .await;
                         return Ok(response);
                     }
                     Err(e) => {
@@ -176,19 +194,33 @@ impl LlmState {
         // Skip failover when the user explicitly selected a provider (e.g.
         // "nvidia/moonshotai/kimi-k2.5"), surface the error instead of
         // silently routing to a different model
-        let (served, mut response) = if explicit_provider {
+        let outcome = if explicit_provider {
             self.complete_direct(&request, &context, &provider_name, &model_id, &provider)
-                .await?
+                .await
         } else {
             self.complete_with_failover(&request, &context, &provider_name, &model_id, &provider)
-                .await?
+                .await
+        };
+        let (served, mut response) = match outcome {
+            Ok(served) => served,
+            Err(e) => {
+                settle_unserved(held);
+                return Err(e);
+            }
         };
 
         if let Some(ref mut usage) = response.usage {
-            self.record_served_usage(&context, &served.provider, &served.model, usage)
-                .await;
+            self.record_served_usage(&context, &served.provider, &served.model, usage);
             usage.cost = self.request_cost(&context, &served.provider, &served.model, usage);
+        } else {
+            // A provider that reports no usage is billed on an estimate rather
+            // than served for free
+            let usage = crate::meter::estimated_response_usage(&request, &response);
+            tracing::info!(?usage, "response without usage, settling on an estimate");
+            self.record_served_usage(&context, &served.provider, &served.model, &usage);
         }
+        self.settle_served(&context, held, &served.provider, &served.model)
+            .await;
 
         // Store successful response in cache. A response without usage is
         // never stored, since a hit on it could not be billed
@@ -214,10 +246,10 @@ impl LlmState {
     /// Meter, charge, and report a served completion's usage
     ///
     /// Shared by live responses, cache hits, and discarded cascade attempts so
-    /// all are billed the same way: usage events, the managed spend settlement
-    /// (credit wallet or included allowance, each with a fresh idempotency
-    /// key), and the dashboard usage report
-    async fn record_served_usage(&self, context: &RequestContext, provider_name: &str, model_id: &str, usage: &Usage) {
+    /// all are billed the same way: usage events, the attempt's charge on the
+    /// request's tab (settled once against its reservation), and the
+    /// dashboard usage report
+    fn record_served_usage(&self, context: &RequestContext, provider_name: &str, model_id: &str, usage: &Usage) {
         // Record usage for billing
         #[cfg(feature = "billing")]
         if let Some(ref recorder) = self.inner.usage_recorder {
@@ -233,16 +265,14 @@ impl LlmState {
             );
         }
 
-        // Post-completion charge for actual usage
+        // The attempt's charge, settled with the request's reservation
         #[cfg(feature = "billing")]
-        self.settle_spend_for_usage(
-            context,
-            provider_name,
-            model_id,
-            usage.prompt_tokens,
-            usage.completion_tokens,
-        )
-        .await;
+        if let Some(tab) = context.parts.extensions.get::<crate::tab::SpendTab>() {
+            tab.add(
+                self.request_cost(context, provider_name, model_id, usage)
+                    .map(|cost| cost.cost_usd),
+            );
+        }
 
         // Report usage to synapse-api for dashboard charts and reconciliation
         synapse_core::report_served_usage(
@@ -270,22 +300,6 @@ impl LlmState {
                 .request_cost(context, provider_name, model_id, usage)
                 .map_or(0.0, |cost| cost.cost_usd),
         }
-    }
-
-    /// Report a stream's served usage once its final usage arrives
-    fn with_usage_report(&self, stream: EventStream, context: &RequestContext, served: &Served) -> EventStream {
-        let Some(sink) = context.parts.extensions.get::<synapse_core::UsageReportSink>().cloned() else {
-            return stream;
-        };
-        let this = self.clone();
-        let ctx = context.clone();
-        let served = served.clone();
-        Box::pin(stream.map(move |item| {
-            if let Ok(StreamEvent::Usage(ref usage)) = item {
-                sink.report(this.served_usage(&ctx, &served.provider, &served.model, usage));
-            }
-            item
-        }))
     }
 
     /// What a served attempt cost the caller, for reporting on its usage
@@ -402,15 +416,15 @@ impl LlmState {
         // the product's included allowance), priced on the most expensive
         // model that may serve each attempt, summed over the attempts a
         // cascade may bill (a managed request for an unpriced model is
-        // refused here)
+        // refused here). The reservation is settled when the stream ends
         #[cfg(feature = "billing")]
-        {
+        let held: Held = {
+            bound_managed_output(&mut request, &context);
             let stages = self.serving_candidates(&context, &provider_name, &model_id, explicit_provider, cascade);
-            if let Some(cost) = self.estimate_request_cost(&context, &stages, &request)? {
-                let on_free_model = self.served_only_by_free_model(&context, &stages);
-                self.check_spend(&context, cost, on_free_model).await?;
-            }
-        }
+            self.admit_managed(&mut context, &stages, &request).await?
+        };
+        #[cfg(not(feature = "billing"))]
+        let held: Held = ();
 
         // What the request cost before the attempt that serves the stream
         // (a discarded cascade attempt), added to the cost it reports
@@ -419,11 +433,11 @@ impl LlmState {
         // Skip failover/cascade when the user explicitly selected a
         // provider, surface the error instead of silently routing to a
         // different model
-        let (served, stream) = if explicit_provider {
+        let outcome = if explicit_provider {
             self.complete_stream_direct(&request, &context, &provider_name, &model_id, &provider)
-                .await?
+                .await
         } else if cascade {
-            let (served, stream, discarded) = self
+            match self
                 .complete_stream_with_cascade(
                     &request,
                     &context,
@@ -432,76 +446,89 @@ impl LlmState {
                     &provider,
                     &self.inner.routing_config.cascade,
                 )
-                .await?;
-            // The escalated stream is metered below; the discarded first
-            // attempt was paid for upstream, so it is billed at its own price
-            if let Some(Discarded { served, usage }) = discarded {
-                self.record_served_usage(&context, &served.provider, &served.model, &usage)
-                    .await;
-                prior_cost = self.request_cost(&context, &served.provider, &served.model, &usage);
+                .await
+            {
+                Ok((served, stream, discarded)) => {
+                    // The escalated stream is metered below; the discarded
+                    // first attempt was paid for upstream, so it is billed at
+                    // its own price
+                    if let Some(Discarded { served, usage }) = discarded {
+                        self.record_served_usage(&context, &served.provider, &served.model, &usage);
+                        prior_cost = self.request_cost(&context, &served.provider, &served.model, &usage);
+                    }
+                    Ok((served, stream))
+                }
+                Err(e) => Err(e),
             }
-            (served, stream)
         } else {
             self.complete_stream_with_failover(&request, &context, &provider_name, &model_id, &provider)
-                .await?
+                .await
+        };
+        // An attempt billed before the failure (a cascade attempt cut off
+        // mid-buffer) is charged; otherwise the reservation is freed
+        let (served, stream) = match outcome {
+            Ok(served) => served,
+            Err(e) => {
+                settle_unserved(held);
+                return Err(e);
+            }
         };
 
         // Report what the request cost on the stream's final usage
         let stream = self.with_reported_cost(stream, &context, &served, prior_cost);
 
-        // Report the served usage to synapse-api for dashboard charts and
-        // reconciliation, on the model that served the stream
-        let stream = self.with_usage_report(stream, &context, &served);
+        // Meter, charge, and report the stream exactly once, on the model
+        // that served it, whenever it terminates: its normal end, a client
+        // disconnect, or a provider error mid-stream
+        let tally = crate::meter::UsageTally::new(crate::estimate::estimated_input_tokens(&request.messages));
+        let settle = self.stream_settlement(&context, &served, held);
+        let stream = crate::meter::MeteredStream::new(stream, tally, settle, None);
 
-        // Wrap stream to intercept usage events for billing, on the model that
-        // served the stream
-        let actual_model = served.model.clone();
+        Ok((served.model, Box::pin(stream)))
+    }
 
-        #[cfg(feature = "billing")]
-        if let Some(ref recorder) = self.inner.usage_recorder {
-            let recorder = recorder.clone();
-            let inner = Arc::clone(&self.inner);
-            let ctx = context.clone();
-            let Served {
-                provider: prov,
-                model: mdl,
-            } = served;
-
-            let billing_client = inner.billing_client.clone();
-            let metered_stream = stream.map(move |item| {
-                if let Ok(StreamEvent::Usage(ref usage)) = item {
+    /// Settle a served stream's usage: the usage events, the reservation
+    /// (at everything the request billed), and the dashboard usage report
+    #[cfg_attr(not(feature = "billing"), allow(unused_variables))]
+    fn stream_settlement(&self, context: &RequestContext, served: &Served, held: Held) -> crate::meter::Settle {
+        let this = self.clone();
+        let ctx = context.clone();
+        let served = served.clone();
+        Box::new(move |usage: Usage| {
+            #[cfg(feature = "billing")]
+            {
+                let inner = &this.inner;
+                if let Some(ref recorder) = inner.usage_recorder {
                     dispatch_usage_event(
-                        &recorder,
+                        recorder,
                         &ctx,
-                        &prov,
-                        &mdl,
+                        &served.provider,
+                        &served.model,
                         usage.prompt_tokens,
                         usage.completion_tokens,
                         &inner.model_registry,
                         &inner.margins,
                     );
-
-                    // Charge actual usage (fire-and-forget)
-                    if let Some(ref client) = billing_client {
-                        spawn_spend_settlement(
-                            client.clone(),
-                            &ctx,
-                            &prov,
-                            &mdl,
-                            usage.prompt_tokens,
-                            usage.completion_tokens,
-                            &inner.model_registry,
-                            &inner.margins,
-                        );
-                    }
                 }
-                item
-            });
 
-            return Ok((actual_model, Box::pin(metered_stream)));
-        }
+                // Settle the reservation at everything the request billed,
+                // this stream's usage included
+                if let Some((reservation, tab)) = held {
+                    tab.add(
+                        this.request_cost(&ctx, &served.provider, &served.model, &usage)
+                            .map(|cost| cost.cost_usd),
+                    );
+                    let amount = tab.amount(reservation.estimated_usd());
+                    reservation.settle_in_background(amount, format!("{}/{}", served.provider, served.model));
+                }
+            }
 
-        Ok((actual_model, stream))
+            // Report usage to synapse-api for dashboard charts and reconciliation
+            synapse_core::report_served_usage(
+                &ctx.parts.extensions,
+                this.served_usage(&ctx, &served.provider, &served.model, &usage),
+            );
+        })
     }
 
     /// Build `LlmState` from configuration, constructing all providers
@@ -570,8 +597,6 @@ impl LlmState {
                 usage_recorder: None,
                 #[cfg(feature = "billing")]
                 billing_client: None,
-                #[cfg(feature = "billing")]
-                billing_fail_mode: SpendFailModes::default(),
                 #[cfg(feature = "cache")]
                 response_cache: None,
             }),
@@ -645,10 +670,9 @@ impl LlmState {
     ///
     /// Panics if called after the inner `Arc` has been cloned
     #[cfg(feature = "billing")]
-    pub fn set_billing_client(&mut self, client: synapse_billing::AetherClient, fail_modes: SpendFailModes) {
+    pub fn set_billing_client(&mut self, client: synapse_billing::AetherClient) {
         let inner = Arc::get_mut(&mut self.inner).expect("set_billing_client must be called before state is shared");
         inner.billing_client = Some(client);
-        inner.billing_fail_mode = fail_modes;
     }
 
     /// Attach a response cache for LLM completions
@@ -1374,6 +1398,8 @@ impl LlmState {
         let mut buffered_text = String::new();
         let mut buffer_bytes: usize = 0;
         let mut committed = false;
+        // What the initial attempt has used, billed if it is thrown away
+        let mut tally = crate::meter::UsageTally::new(crate::estimate::estimated_input_tokens(&request.messages));
 
         let timeout = tokio::time::Duration::from_secs(cascade_config.buffer_timeout_secs);
         let deadline = tokio::time::Instant::now() + timeout;
@@ -1394,10 +1420,16 @@ impl LlmState {
                 }
                 // Stream ended
                 Ok(None) => break,
-                // Stream error, propagate
-                Ok(Some(Err(e))) => return Err(e),
+                // Stream error, propagate. The provider was paid for what it
+                // produced before failing, so that is billed first
+                Ok(Some(Err(e))) => {
+                    self.record_served_usage(context, &initial.provider, &initial.model, &tally.billable());
+                    return Err(e);
+                }
                 // Stream event
                 Ok(Some(Ok(event))) => {
+                    tally.observe(&event);
+
                     // Track buffer size
                     if let StreamEvent::Delta(ref delta) = event
                         && let Some(ref content) = delta.content
@@ -1506,15 +1538,14 @@ impl LlmState {
             )
             .await
         {
+            // The discarded attempt is billed on its reported usage, or on
+            // what it streamed when its provider reported none
             Ok((escalated, stream)) => {
-                let discarded = buffered_events.into_iter().find_map(|event| match event {
-                    StreamEvent::Usage(usage) => Some(Discarded {
-                        served: initial.clone(),
-                        usage,
-                    }),
-                    _ => None,
-                });
-                Ok((escalated, stream, discarded))
+                let discarded = Discarded {
+                    served: initial.clone(),
+                    usage: tally.billable(),
+                };
+                Ok((escalated, stream, Some(discarded)))
             }
             // The initial answer is complete and already paid for, so a failed
             // escalation serves it rather than surface an error
@@ -1822,6 +1853,29 @@ fn attempt_cost(
     ))
 }
 
+/// Output limit set on a managed request that names none
+///
+/// Matches the free-tier per-request output cap and the limit Anthropic
+/// requests already default to. The entitlement middleware sets the caller's
+/// tier limit on the request body first, so this applies only when no tier
+/// limit was resolved (a request outside the gateway's HTTP middleware)
+#[cfg(feature = "billing")]
+pub(crate) const DEFAULT_MANAGED_MAX_TOKENS: u32 = 4096;
+
+/// Bound a managed request's output so its spend check estimates on a real
+/// limit: without one, an `OpenAI`-format request's output was bounded only
+/// by the model while the check assumed 1024 tokens
+#[cfg(feature = "billing")]
+fn bound_managed_output(request: &mut CompletionRequest, context: &RequestContext) {
+    let managed = context
+        .billing_identity
+        .as_ref()
+        .is_some_and(|identity| identity.mode == synapse_core::BillingMode::Managed);
+    if managed {
+        request.params.max_tokens.get_or_insert(DEFAULT_MANAGED_MAX_TOKENS);
+    }
+}
+
 /// Price a managed request on the model that will actually serve it
 ///
 /// `model_id` is the resolved, bare model id the registry is keyed by, never
@@ -1868,8 +1922,9 @@ impl LlmState {
         // vision request's image tokens are billed like any other input)
         let estimated_input = crate::estimate::estimated_input_tokens(&request.messages);
 
-        // Estimate output tokens conservatively (use max_tokens if set, else default)
-        let estimated_output = request.params.max_tokens.unwrap_or(1024) as usize;
+        // Estimate output tokens on the request's output limit, which every
+        // managed request carries (see `bound_managed_output`)
+        let estimated_output = request.params.max_tokens.unwrap_or(DEFAULT_MANAGED_MAX_TOKENS) as usize;
 
         let cost = |provider_name: &str, model_id: &str| {
             let margin = self
@@ -1967,200 +2022,118 @@ impl LlmState {
         }
     }
 
-    /// Check that the estimated cost is covered: by the credit wallet, or by
-    /// the product's included allowance when it includes AI in its tier
-    async fn check_spend(
+    /// Admit a managed request: reserve its estimated cost (a hold on the
+    /// credit wallet, or a check of the product's included allowance) and put
+    /// a tab for its billed attempts on the request
+    ///
+    /// Answers the reservation to settle once the request is served (`None`
+    /// when it is not managed). A hold is placed only when the spendable
+    /// balance covers it, atomically in Aether, so parallel requests can no
+    /// longer each pass the same balance check and together overdraw it
+    async fn admit_managed(
+        &self,
+        context: &mut RequestContext,
+        stages: &[Vec<(String, String)>],
+        request: &CompletionRequest,
+    ) -> Result<Held, LlmError> {
+        let Some(cost) = self.estimate_request_cost(context, stages, request)? else {
+            return Ok(None);
+        };
+        let on_free_model = self.served_only_by_free_model(context, stages);
+        let Some(reservation) = self.reserve_spend(context, cost, on_free_model).await? else {
+            return Ok(None);
+        };
+        let tab = crate::tab::SpendTab::default();
+        context.parts.extensions.insert(tab.clone());
+        Ok(Some((reservation, tab)))
+    }
+
+    /// Reserve the estimated cost before serving
+    ///
+    /// Fails closed: when the billing service cannot be reached the managed
+    /// request is refused, since its reservation is the only bound on what it
+    /// may spend on Omni's provider keys
+    async fn reserve_spend(
         &self,
         context: &RequestContext,
         estimated_cost: f64,
         on_free_model: bool,
-    ) -> Result<(), LlmError> {
+    ) -> Result<Option<synapse_billing::Reservation>, LlmError> {
         let Some(ref client) = self.inner.billing_client else {
-            return Ok(());
+            return Ok(None);
         };
 
         let Some(ref identity) = context.billing_identity else {
-            return Ok(());
+            return Ok(None);
         };
 
         match client
-            .check_spend_on(
+            .reserve_spend(
                 &identity.app_id,
                 &identity.entity_type,
                 &identity.entity_id,
                 estimated_cost,
                 on_free_model,
+                "completion",
             )
             .await
         {
-            Ok(synapse_billing::SpendCheck::Allowed) => Ok(()),
-            Ok(synapse_billing::SpendCheck::InsufficientCredits { balance }) => Err(LlmError::InsufficientCredits {
+            Ok(synapse_billing::Reserve::Reserved(reservation)) => Ok(Some(*reservation)),
+            Ok(synapse_billing::Reserve::InsufficientCredits { balance }) => Err(LlmError::InsufficientCredits {
                 message: format!("estimated cost ${estimated_cost:.4} exceeds available balance ${balance:.4}"),
             }),
-            Ok(synapse_billing::SpendCheck::AllowanceExhausted) => Err(LlmError::AllowanceExhausted),
+            Ok(synapse_billing::Reserve::AllowanceExhausted) => Err(LlmError::AllowanceExhausted),
             // A free account that never bought credits may not spend the wallet
-            Ok(synapse_billing::SpendCheck::PaymentRequired) => Err(LlmError::PaymentRequired),
-            // A wallet-billed request follows `wallet_fail_mode` (closed by
-            // default): its balance is the only bound on its spend, so it is
-            // refused with 503 rather than served unbilled
+            Ok(synapse_billing::Reserve::PaymentRequired) => Err(LlmError::PaymentRequired),
             Err(e) => {
-                let wallet = client.bills_wallet(&identity.app_id);
-                match self.inner.billing_fail_mode.for_spend(wallet) {
-                    FailMode::Degraded => {
-                        tracing::error!(
-                            error = %e,
-                            app_id = %identity.app_id,
-                            entity_id = %identity.entity_id,
-                            wallet,
-                            "spend check failed, allowing request under emergency token cap (degraded mode)"
-                        );
-                        Ok(())
-                    }
-                    FailMode::Open => {
-                        tracing::warn!(
-                            error = %e,
-                            app_id = %identity.app_id,
-                            entity_id = %identity.entity_id,
-                            wallet,
-                            "spend check failed, allowing request (fail-open mode)"
-                        );
-                        Ok(())
-                    }
-                    FailMode::Closed => {
-                        tracing::error!(
-                            error = %e,
-                            app_id = %identity.app_id,
-                            entity_id = %identity.entity_id,
-                            wallet,
-                            "spend check failed, rejecting request (fail-closed mode)"
-                        );
-                        Err(LlmError::BillingUnavailable)
-                    }
-                }
+                tracing::error!(
+                    error = %e,
+                    app_id = %identity.app_id,
+                    entity_id = %identity.entity_id,
+                    "spend reservation failed, refusing managed request (fail closed)"
+                );
+                Err(LlmError::BillingUnavailable)
             }
         }
     }
 
-    /// Charge a successful completion's actual usage to the credit wallet, or
-    /// to the product's included allowance
-    async fn settle_spend_for_usage(
-        &self,
-        context: &RequestContext,
-        provider_name: &str,
-        model_id: &str,
-        input_tokens: u32,
-        output_tokens: u32,
-    ) {
-        let Some(ref client) = self.inner.billing_client else {
+    /// Settle a served non-streamed request's reservation at everything it
+    /// billed, reporting the wallet charge to the caller by its charge id
+    async fn settle_served(&self, context: &RequestContext, held: Held, provider_name: &str, model_id: &str) {
+        let Some((reservation, tab)) = held else {
             return;
         };
-
-        let Some(ref identity) = context.billing_identity else {
-            return;
-        };
-
-        if identity.mode != synapse_core::BillingMode::Managed {
-            return;
-        }
-
-        let plan = identity.plan.as_deref();
-        let actual_cost = self
-            .inner
-            .model_registry
-            .find(provider_name, model_id)
-            .map_or(0.0, |profile| {
-                let base = profile.estimate_cost(input_tokens as usize, output_tokens as usize);
-                let margin = self.inner.margins.resolve(Some(&identity.app_id), plan, provider_name);
-                base * margin
-            });
-
-        if actual_cost <= 0.0 {
-            return;
-        }
-
-        let charge = synapse_billing::SpendCharge {
-            amount_usd: actual_cost,
-            description: format!("{provider_name}/{model_id}"),
-            idempotency_key: uuid::Uuid::new_v4().to_string(),
-            reference_type: "completion".to_owned(),
-        };
-
-        match client
-            .settle_spend(&identity.app_id, &identity.entity_type, &identity.entity_id, &charge)
-            .await
-        {
-            // Report the debit to the caller, which can reverse it by its key
-            Ok(synapse_billing::SpendSettlement::Wallet) => {
-                crate::charge::record_charge(&context.parts.extensions, &charge.idempotency_key);
-            }
-            Ok(synapse_billing::SpendSettlement::Allowance) => {}
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    entity_id = %identity.entity_id,
-                    cost = actual_cost,
-                    "failed to charge usage after completion"
-                );
-            }
+        let amount = tab.amount(reservation.estimated_usd());
+        let key = reservation.key().to_owned();
+        let wallet = reservation.is_wallet();
+        if reservation.settle(amount, &format!("{provider_name}/{model_id}")).await && wallet && amount > 0.0 {
+            crate::charge::record_charge(&context.parts.extensions, &key);
         }
     }
 }
 
-/// Spawn a fire-and-forget charge of a streamed completion's actual usage to
-/// the credit wallet, or to the product's included allowance
+/// Finish a request that failed: an attempt it already billed is charged,
+/// otherwise its reservation is freed uncharged
 #[cfg(feature = "billing")]
-#[allow(clippy::too_many_arguments)]
-fn spawn_spend_settlement(
-    client: synapse_billing::AetherClient,
-    context: &RequestContext,
-    provider_name: &str,
-    model_id: &str,
-    input_tokens: u32,
-    output_tokens: u32,
-    model_registry: &ModelRegistry,
-    margins: &MarginPolicy,
-) {
-    let Some(ref identity) = context.billing_identity else {
+fn settle_unserved(held: Held) {
+    let Some((reservation, tab)) = held else {
         return;
     };
-
-    if identity.mode != synapse_core::BillingMode::Managed {
-        return;
+    if tab.billed() {
+        let amount = tab.amount(reservation.estimated_usd());
+        reservation.settle_in_background(amount, "partly served request".to_owned());
+    } else {
+        reservation.release();
     }
+}
 
-    let plan = identity.plan.as_deref();
-    let actual_cost = model_registry.find(provider_name, model_id).map_or(0.0, |profile| {
-        let base = profile.estimate_cost(input_tokens as usize, output_tokens as usize);
-        let margin = margins.resolve(Some(&identity.app_id), plan, provider_name);
-        base * margin
-    });
+#[cfg(not(feature = "billing"))]
+const fn settle_unserved(_held: Held) {}
 
-    if actual_cost <= 0.0 {
-        return;
-    }
-
-    let app_id = identity.app_id.clone();
-    let entity_type = identity.entity_type.clone();
-    let entity_id = identity.entity_id.clone();
-    let desc = format!("{provider_name}/{model_id}");
-
-    tokio::spawn(async move {
-        let charge = synapse_billing::SpendCharge {
-            amount_usd: actual_cost,
-            description: desc,
-            idempotency_key: uuid::Uuid::new_v4().to_string(),
-            reference_type: "completion".to_owned(),
-        };
-
-        if let Err(e) = client.settle_spend(&app_id, &entity_type, &entity_id, &charge).await {
-            tracing::warn!(
-                error = %e,
-                entity_id = %entity_id,
-                cost = actual_cost,
-                "failed to charge usage after streaming completion"
-            );
-        }
-    });
+#[cfg(not(feature = "billing"))]
+impl LlmState {
+    #[allow(clippy::unused_async)]
+    async fn settle_served(&self, _: &RequestContext, _: Held, _: &str, _: &str) {}
 }
 
 /// Dispatch a usage event to the billing recorder

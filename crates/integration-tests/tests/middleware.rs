@@ -166,6 +166,8 @@ async fn rate_limit_returns_429_when_exceeded() {
                 window: "1m".to_owned(),
             }),
             per_ip: None,
+            per_entity: None,
+            max_concurrent_per_entity: None,
             tokens: None,
         })
         .build();

@@ -194,6 +194,9 @@ async fn keys_sent(server: &MockServer, upstream: &Upstream) -> Vec<String> {
         .unwrap_or_default()
         .into_iter()
         .filter(|r| r.method == wiremock::http::Method::POST)
+        // Mock servers are pooled across tests, so a billing call another
+        // test left in flight can land here; only provider calls count
+        .filter(|r| !r.url.path().starts_with("/credits/") && !r.url.path().starts_with("/usage/"))
         .map(|r| {
             let value = r
                 .headers

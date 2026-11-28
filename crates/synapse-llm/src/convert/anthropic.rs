@@ -604,12 +604,15 @@ impl AnthropicStreamState {
     /// Convert an Anthropic stream event to internal stream events
     pub fn convert_event(&mut self, event: &AnthropicStreamEvent) -> Vec<StreamEvent> {
         match event {
-            AnthropicStreamEvent::MessageStart { message } => {
-                if let Some(usage) = &message.usage {
+            AnthropicStreamEvent::MessageStart { message } => match &message.usage {
+                // Emitted now so a stream cut off before `message_delta` is
+                // still billed for the prompt Anthropic already charged
+                Some(usage) => {
                     self.input_tokens = usage.input_tokens;
+                    vec![StreamEvent::PromptTokens(usage.input_tokens)]
                 }
-                Vec::new()
-            }
+                None => Vec::new(),
+            },
 
             AnthropicStreamEvent::Ping | AnthropicStreamEvent::Unknown => Vec::new(),
 
@@ -770,6 +773,7 @@ pub fn internal_to_anthropic_stream_events(
         StreamEvent::Done => {
             vec![AnthropicStreamEvent::MessageStop]
         }
+        StreamEvent::PromptTokens(_) => Vec::new(),
     }
 }
 
@@ -950,6 +954,23 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e,
             StreamEvent::Delta(d) if d.finish_reason == Some(FinishReason::Stop))));
         assert!(matches!(events.last(), Some(StreamEvent::Done)));
+    }
+
+    #[test]
+    fn stream_reports_prompt_tokens_at_message_start() {
+        // A stream cut off before message_delta is still billed for its prompt
+        let mut state = AnthropicStreamState::new();
+        let events = sse(
+            &mut state,
+            &[
+                json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant",
+                    "model": "claude-opus-5-5", "usage": {"input_tokens": 100, "output_tokens": 1}}}),
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}}),
+            ],
+        );
+        assert!(matches!(events.first(), Some(StreamEvent::PromptTokens(100))));
+        assert!(usage_of(&events).is_empty());
     }
 
     #[test]

@@ -77,15 +77,15 @@ async fn mock_aether() -> MockServer {
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "eventId": "e" })))
         .mount(&aether)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/credits/facet/user/u1/check"))
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/u1/holds"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "sufficient": true, "balance": 10.0 })),
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 10.0 })),
         )
         .mount(&aether)
         .await;
     Mock::given(method("POST"))
-        .and(path("/credits/facet/user/u1/deduct"))
+        .and(path("/credits/facet/user/u1/holds/settle"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "success": true })))
         .mount(&aether)
         .await;
@@ -154,7 +154,7 @@ async fn reports_and_charges(
             .into_iter()
             .flat_map(|body| body["events"].as_array().cloned().unwrap_or_default())
             .collect();
-        let charges = bodies(aether, "/credits/facet/user/u1/deduct").await;
+        let charges = bodies(aether, "/credits/facet/user/u1/holds/settle").await;
         if events.len() >= count && charges.len() >= count {
             return (events, charges);
         }

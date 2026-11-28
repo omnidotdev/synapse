@@ -7,10 +7,11 @@ use crate::{
     storage::{cache::CacheLimiter, memory::MemoryLimiter},
 };
 
-/// HTTP request-level rate limiter (global and per-IP)
+/// HTTP request-level rate limiter (global, per-IP, and per-entity)
 pub struct RequestLimiter {
     global: Option<Limiter>,
     per_ip: Option<Limiter>,
+    per_entity: Option<Limiter>,
 }
 
 enum Limiter {
@@ -33,7 +34,17 @@ impl RequestLimiter {
             .map(|rl| build_limiter(&config.storage, rl))
             .transpose()?;
 
-        Ok(Self { global, per_ip })
+        let per_entity = config
+            .per_entity
+            .as_ref()
+            .map(|rl| build_limiter(&config.storage, rl))
+            .transpose()?;
+
+        Ok(Self {
+            global,
+            per_ip,
+            per_entity,
+        })
     }
 
     /// Check global rate limit
@@ -48,6 +59,14 @@ impl RequestLimiter {
     pub async fn check_ip(&self, ip: &str) -> Result<(), RateLimitError> {
         if let Some(ref limiter) = self.per_ip {
             check_limiter(limiter, ip).await?;
+        }
+        Ok(())
+    }
+
+    /// Check the per-entity rate limit for an authenticated billing identity
+    pub async fn check_entity(&self, entity: &str) -> Result<(), RateLimitError> {
+        if let Some(ref limiter) = self.per_entity {
+            check_limiter(limiter, &format!("entity:{entity}")).await?;
         }
         Ok(())
     }

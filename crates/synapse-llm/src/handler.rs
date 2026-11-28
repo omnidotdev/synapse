@@ -146,6 +146,8 @@ fn openai_stream_response(
             Ok(Event::default().data(data))
         }
         Ok(StreamEvent::Done) => Ok(Event::default().data("[DONE]")),
+        // Billing-only, consumed before the stream reaches a handler
+        Ok(StreamEvent::PromptTokens(_)) => Ok(Event::default().comment("")),
         Err(e) => {
             use synapse_core::HttpError;
 

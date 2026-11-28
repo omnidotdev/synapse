@@ -42,7 +42,7 @@ synapse-ratelimit.workspace = true
 synapse-telemetry.workspace = true
 thiserror.workspace = true
 tiktoken-rs.workspace = true
-tokio = { workspace = true, features = ["time", "sync"] }
+tokio = { workspace = true, features = ["rt", "time", "sync"] }
 regex.workspace = true
 tracing.workspace = true
 url.workspace = true

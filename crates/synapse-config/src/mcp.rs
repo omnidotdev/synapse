@@ -39,6 +39,23 @@ pub struct McpServerConfig {
     /// Enable structured content responses
     #[serde(default)]
     pub structured_content: bool,
+    /// Retail USD charged per call, for a server that runs on Omni's own
+    /// credentials (e.g. a search API key on Omni's account). Its tools are
+    /// served only to a managed billing identity whose spend check passes
+    /// (a paying customer under `wallet_requires_paying_customer`), and each
+    /// call is charged; BYOK, anonymous, and free callers are refused. A
+    /// server without a price is free to call
+    #[serde(default)]
+    pub price_per_call_usd: Option<f64>,
+    /// Refuse a call whose arguments name a URL that is not public: a
+    /// non-HTTP scheme, loopback, private (RFC 1918), link-local and cloud
+    /// metadata addresses, carrier-grade NAT, IPv6 unique-local, or a cluster
+    /// name (`*.svc`, `*.cluster.local`, `*.internal`, `localhost`). Set on any
+    /// server that fetches what a caller names. The check resolves the host
+    /// itself, so a server that follows redirects or re-resolves can still be
+    /// steered; do not expose such a server where internal services listen
+    #[serde(default)]
+    pub block_private_urls: bool,
 }
 
 /// MCP server transport types

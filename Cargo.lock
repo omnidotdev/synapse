@@ -4760,6 +4760,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -4802,6 +4803,7 @@ dependencies = [
  "anyhow",
  "axum",
  "axum-server",
+ "futures-util",
  "http 1.4.0",
  "jwt-compact",
  "mini-moka",
@@ -4830,6 +4832,7 @@ dependencies = [
  "tracing",
  "tts",
  "url",
+ "uuid",
  "wiremock",
 ]
 

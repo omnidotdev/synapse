@@ -140,6 +140,8 @@ pub fn stream_to_chat_events(
     let mapped = stream.filter_map(|result| async move {
         match result {
             Err(e) => Some(Err(SynapseClientError::Llm(e.to_string()))),
+            // Billing-only, never surfaced to a client
+            Ok(llm::StreamEvent::PromptTokens(_)) => None,
             Ok(llm::StreamEvent::Done) => Some(Ok(types::ChatEvent::Done {
                 finish_reason: None,
                 usage: None,
