@@ -320,3 +320,40 @@ async fn bearer_takes_precedence_over_x_api_key() {
     let response = router.oneshot(request).await.unwrap();
     assert_eq!(response.status(), http::StatusCode::OK);
 }
+
+/// synapse-api evicts a revoked key with only the gateway secret, so the
+/// invalidation route must be reachable without an API key, and refuse a
+/// wrong secret itself
+#[tokio::test]
+async fn key_invalidation_needs_the_gateway_secret_not_an_api_key() {
+    let api = MockServer::start().await;
+    let api_url = Url::parse(&api.uri()).unwrap();
+    let secret = SecretString::from("gateway-secret");
+    let resolver = ApiKeyResolver::new(api_url, secret.clone(), Duration::from_secs(60), 100, false).unwrap();
+    let auth_resolver = resolver.clone();
+    let router = Router::new()
+        .route(
+            "/internal/invalidate-key",
+            axum::routing::post(crate::invalidate::invalidate_key_handler).with_state(crate::invalidate::InvalidateState {
+                resolver,
+                gateway_secret: secret,
+            }),
+        )
+        .layer(axum::middleware::from_fn(move |req, next| {
+            let resolver = auth_resolver.clone();
+            async move { auth::auth_middleware(resolver, None, Vec::new(), None, "synapse".to_owned(), req, next).await }
+        }));
+
+    let call = |secret: &'static str| {
+        Request::post("/internal/invalidate-key")
+            .header("x-gateway-secret", secret)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::json!({ "keyHash": "a".repeat(64) }).to_string()))
+            .unwrap()
+    };
+
+    let ok = router.clone().oneshot(call("gateway-secret")).await.unwrap();
+    assert_eq!(ok.status(), http::StatusCode::NO_CONTENT);
+    let wrong = router.clone().oneshot(call("wrong")).await.unwrap();
+    assert_eq!(wrong.status(), http::StatusCode::UNAUTHORIZED);
+}

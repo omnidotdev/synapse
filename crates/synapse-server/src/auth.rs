@@ -73,7 +73,7 @@ pub async fn auth_middleware(
 
     let path = request.uri().path().to_string();
 
-    if public_paths.iter().any(|p| path.starts_with(p)) {
+    if public_paths.iter().any(|p| path.starts_with(p)) || is_gateway_secret_route(&path) {
         return next.run(request).await;
     }
 
@@ -187,9 +187,30 @@ async fn resolve_vault_keys(
     keys
 }
 
+/// Service-to-service routes that authenticate with the shared gateway
+/// secret (`x-gateway-secret`, checked in constant time by their handlers)
+/// rather than an API key: synapse-api evicting a revoked key, and Aether
+/// announcing an entitlement change. Neither caller holds a Synapse key, so
+/// API-key auth in front of them refused every call
+const GATEWAY_SECRET_ROUTES: &[&str] = &["/internal/invalidate-key", "/webhooks/entitlements"];
+
+fn is_gateway_secret_route(path: &str) -> bool {
+    GATEWAY_SECRET_ROUTES.contains(&path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_gateway_secret_routes_skip_api_key_auth() {
+        assert!(is_gateway_secret_route("/internal/invalidate-key"));
+        assert!(is_gateway_secret_route("/webhooks/entitlements"));
+        assert!(!is_gateway_secret_route("/internal/invalidate-key/x"));
+        assert!(!is_gateway_secret_route("/internal/other"));
+        assert!(!is_gateway_secret_route("/v1/chat/completions"));
+        assert!(!is_gateway_secret_route("/mcp/tools/call"));
+    }
 
     /// Build a resolved key from the synapse-api wire shape so the tests also
     /// pin the camelCase contract (`appId`, `billingEntity`)
