@@ -681,11 +681,55 @@ async fn handle_speech(State(state): State<Arc<MockLlmState>>) -> impl IntoRespo
 /// input tokens, 1,056 output tokens (one medium square image)
 pub const MOCK_EDIT_USAGE: (u64, u64, u64) = (10_000, 50, 1056);
 
+/// Edit fields each model family accepts, as `OpenAI` documents them; the
+/// mock refuses any other with a 400, like the real API
+fn accepted_edit_params(model: &str) -> &'static [&'static str] {
+    match model {
+        m if m.starts_with("gpt-image-") => &[
+            "model",
+            "prompt",
+            "image",
+            "image[]",
+            "mask",
+            "n",
+            "user",
+            "size",
+            "quality",
+            "background",
+            "output_format",
+            "output_compression",
+            "input_fidelity",
+        ],
+        "dall-e-2" => &[
+            "model",
+            "prompt",
+            "image",
+            "mask",
+            "n",
+            "user",
+            "size",
+            "response_format",
+        ],
+        _ => &[
+            "model",
+            "prompt",
+            "image",
+            "image[]",
+            "mask",
+            "n",
+            "user",
+            "size",
+            "quality",
+            "response_format",
+        ],
+    }
+}
+
 async fn handle_image_edit(
     State(state): State<Arc<MockLlmState>>,
     headers: HeaderMap,
     mut multipart: Multipart,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     state.request_count.fetch_add(1, Ordering::Relaxed);
 
     let mut parts = Vec::new();
@@ -702,6 +746,16 @@ async fn handle_image_edit(
         });
     }
 
+    let model = parts
+        .iter()
+        .find(|part| part.name == "model")
+        .map(|part| String::from_utf8_lossy(&part.data).into_owned())
+        .unwrap_or_default();
+    let refused = parts
+        .iter()
+        .find(|part| !accepted_edit_params(&model).contains(&part.name.as_str()))
+        .map(|part| part.name.clone());
+
     state.image_edits.lock().unwrap().push(CapturedEdit {
         authorization: headers
             .get("authorization")
@@ -710,8 +764,16 @@ async fn handle_image_edit(
         parts,
     });
 
+    if let Some(unknown) = refused {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": { "message": format!("Unknown parameter: '{unknown}'.") } })),
+        )
+            .into_response();
+    }
+
     let (image_tokens, text_tokens, output_tokens) = MOCK_EDIT_USAGE;
-    Json(serde_json::json!({
+    Json::<serde_json::Value>(serde_json::json!({
         "created": 1_700_000_000,
         "data": [{ "b64_json": "bW9jay1pbWFnZQ==" }],
         "usage": {
@@ -721,4 +783,5 @@ async fn handle_image_edit(
             "total_tokens": image_tokens + text_tokens + output_tokens
         }
     }))
+    .into_response()
 }

@@ -159,6 +159,12 @@ impl Server {
         let mut context = context.clone();
         resolve_byok_key(&mut context, provider.key_provider())?;
 
+        // Translated for the model (or refused with a 400) before it is
+        // priced or sent, exactly like a generation
+        let mut request = request.clone();
+        let url_from_b64 = crate::params::prepare_edit(&mut request)?;
+        let request = &request;
+
         #[cfg(feature = "billing")]
         let managed = Self::managed_edit_estimate(&context, provider.name(), request)?;
         #[cfg(feature = "billing")]
@@ -205,10 +211,6 @@ impl Server {
             self.report_usage(&context, &billed);
         }
 
-        // A GPT Image edit always returns base64: a requested URL is the
-        // image as a `data:` URL
-        let base64_only = crate::params::Family::of(bare_model(&request.model)) == crate::params::Family::GptImage;
-        let url_from_b64 = (base64_only && request.response_format.as_deref() == Some("url")).then_some("image/png");
         Ok(crate::params::shape_response(response, url_from_b64))
     }
 
