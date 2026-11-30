@@ -61,7 +61,7 @@ impl TtsProvider for ElevenLabsProvider {
 
         let body = ElevenLabsRequest {
             text: &request.input,
-            model_id: &request.model,
+            model_id: super::bare_model(&request.model),
         };
 
         let response = self

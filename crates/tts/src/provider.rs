@@ -1,6 +1,14 @@
 pub mod elevenlabs;
 pub mod openai_tts;
 
+/// Model id without its `provider/` prefix, as the upstream API expects it
+///
+/// Requests name a model as `openai/tts-1` to route it; the provider itself
+/// knows the model only as `tts-1`
+pub fn bare_model(model: &str) -> &str {
+    model.split_once('/').map_or(model, |(_, name)| name)
+}
+
 use async_trait::async_trait;
 use secrecy::SecretString;
 

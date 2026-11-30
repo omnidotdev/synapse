@@ -65,7 +65,7 @@ impl TtsProvider for OpenAiTtsProvider {
         );
 
         let body = OpenAiTtsRequest {
-            model: &request.model,
+            model: super::bare_model(&request.model),
             input: &request.input,
             voice: &request.voice,
             response_format: request.response_format.as_deref(),
