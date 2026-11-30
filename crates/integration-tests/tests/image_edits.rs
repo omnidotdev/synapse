@@ -489,3 +489,68 @@ async fn an_unsupported_edit_value_is_a_400_before_any_hold_or_provider_call() {
     }
     assert!(mock.image_edits().is_empty(), "never sent upstream");
 }
+
+#[tokio::test]
+async fn a_gpt_image_1_mini_edit_is_sent_only_the_fields_it_supports() {
+    let mock = MockLlm::start().await.unwrap();
+    let server = unbilled_server(&mock).await;
+
+    // As Creator may send it: high fidelity, which the mini model refuses
+    let form = Form::new()
+        .text("model", "mock/gpt-image-1-mini")
+        .text("prompt", "make it blue")
+        .part("image[]", image(b"ref-one", "og.png"))
+        .text("quality", "low")
+        .text("size", "1024x1024")
+        .text("n", "1")
+        .text("input_fidelity", "high")
+        .text("moderation", "low")
+        .text("partial_images", "2")
+        .text("background", "opaque")
+        .text("output_format", "webp")
+        .text("output_compression", "80")
+        .text("user", "u1");
+    let resp = send_edit(&server, form).await;
+
+    let status = resp.status();
+    assert_eq!(status, 200, "{}", resp.text().await.unwrap());
+    assert_eq!(
+        upstream_text(&mock),
+        pairs(&[
+            ("model", "gpt-image-1-mini"),
+            ("prompt", "make it blue"),
+            ("quality", "low"),
+            ("size", "1024x1024"),
+            ("n", "1"),
+            ("moderation", "low"),
+            ("background", "opaque"),
+            ("output_format", "webp"),
+            ("output_compression", "80"),
+            ("user", "u1"),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_gpt_image_1_5_edit_keeps_its_input_fidelity() {
+    let mock = MockLlm::start().await.unwrap();
+    let server = unbilled_server(&mock).await;
+
+    let form = Form::new()
+        .text("model", "mock/gpt-image-1.5")
+        .text("prompt", "make it blue")
+        .part("image[]", image(b"ref-one", "og.png"))
+        .text("input_fidelity", "high")
+        .text("partial_images", "1");
+    let resp = send_edit(&server, form).await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        upstream_text(&mock),
+        pairs(&[
+            ("model", "gpt-image-1.5"),
+            ("prompt", "make it blue"),
+            ("input_fidelity", "high"),
+        ])
+    );
+}

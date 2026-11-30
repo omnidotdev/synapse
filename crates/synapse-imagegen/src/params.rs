@@ -8,8 +8,25 @@
 //! is the nearest GPT Image portrait size), and a value with no equivalent is
 //! refused with a clear 400 instead of an upstream error.
 //!
-//! Source: the `OpenAI` image generation API reference, read 2026-11-30:
+//! Source: the `OpenAI` image generation and edit API references, read
+//! 2026-11-30:
 //! <https://developers.openai.com/api/reference/resources/images/methods/generate>
+//! <https://developers.openai.com/api/reference/resources/images/methods/edit>
+//!
+//! Per-model support those references document, which this module follows:
+//!
+//! - `background`, `moderation`, `output_format`, `output_compression`
+//!   (with `jpeg` or `webp` only) are GPT Image only, on generations and
+//!   edits alike
+//! - `style` and `response_format` are legacy DALL-E parameters, unsupported
+//!   by GPT Image models
+//! - `input_fidelity` is an edit parameter: `high` and `low` on
+//!   `gpt-image-1.5`, while "`gpt-image-1-mini` supports only `low`", its
+//!   default, so it is never sent to `gpt-image-1-mini`
+//! - `partial_images` only shapes a streamed response, and the gateway
+//!   serves no streamed images, so it is never sent
+//! - `n` (1 to 10) and `user` are accepted by every model, except that
+//!   DALL-E 3 generates one image per request
 //!
 //! GPT Image models always return base64 (`b64_json`). A caller that asks
 //! for `response_format: "url"` from one gets the image as a `data:` URL in
@@ -343,14 +360,14 @@ pub fn prepare_edit(request: &mut ImageEditRequest) -> Result<Option<&'static st
         (text("output_compression"), text("moderation"), text("input_fidelity"));
 
     let mut url_from_b64 = None;
-    let (size, quality, response_format) = match Family::of(model) {
+    let (size, quality, response_format, input_fidelity) = match Family::of(model) {
         Family::GptImage => {
             let size = gpt_image_size(size.as_deref(), model)?;
             let quality = gpt_image_quality(quality.as_deref(), model)?;
             // Always base64 upstream, and the field itself is refused
             url_from_b64 = gpt_image_url_type(response_format.as_deref(), output_format.as_deref(), model)?;
             reject_field("style", style.as_ref(), model)?;
-            reject_field("moderation", moderation.as_ref(), model)?;
+            check_choice("moderation", moderation.as_deref(), model, &["auto", "low"])?;
             let compression = output_compression
                 .as_deref()
                 .map(|c| {
@@ -359,7 +376,9 @@ pub fn prepare_edit(request: &mut ImageEditRequest) -> Result<Option<&'static st
                 })
                 .transpose()?;
             gpt_image_output(background.as_deref(), output_format.as_deref(), compression, model)?;
-            (size, quality, None)
+            // `gpt-image-1-mini` takes only `low` fidelity, its default
+            let input_fidelity = input_fidelity.filter(|_| model != "gpt-image-1-mini");
+            (size, quality, None, input_fidelity)
         }
         Family::DallE2 => {
             const SIZES: [&str; 3] = ["256x256", "512x512", "1024x1024"];
@@ -393,7 +412,7 @@ pub fn prepare_edit(request: &mut ImageEditRequest) -> Result<Option<&'static st
             ] {
                 reject_field(field, value.as_ref(), model)?;
             }
-            (size, None, response_format)
+            (size, None, response_format, None)
         }
         Family::DallE3 => return Err(invalid(format!("{model} does not support image edits"))),
         Family::Other => return Ok(None),
@@ -402,9 +421,13 @@ pub fn prepare_edit(request: &mut ImageEditRequest) -> Result<Option<&'static st
     set_form_text(request, "size", size.as_deref());
     set_form_text(request, "quality", quality.as_deref());
     set_form_text(request, "response_format", response_format.as_deref());
+    set_form_text(request, "input_fidelity", input_fidelity.as_deref());
+    // Shapes only a streamed response, which the gateway never serves
+    set_form_text(request, "partial_images", None);
     request.size = size;
     request.quality = quality;
     request.response_format = response_format;
+    request.input_fidelity = input_fidelity;
     Ok(url_from_b64)
 }
 
@@ -605,7 +628,7 @@ mod tests {
             [("size", "256x256")],
             [("quality", "ultra")],
             [("style", "vivid")],
-            [("moderation", "low")],
+            [("moderation", "high")],
             [("output_compression", "50")],
         ] {
             let mut all = vec![("model", "gpt-image-1"), ("prompt", "p")];
@@ -648,5 +671,44 @@ mod tests {
         let mut request = edit(&fields, 1);
         assert_eq!(prepare_edit(&mut request).unwrap(), None);
         assert_eq!(texts(&request), pairs(&fields));
+    }
+
+    #[test]
+    fn gpt_image_1_mini_is_never_sent_input_fidelity_or_partial_images() {
+        let fields = [
+            ("model", "openai/gpt-image-1-mini"),
+            ("prompt", "p"),
+            ("input_fidelity", "high"),
+            ("partial_images", "2"),
+            ("moderation", "low"),
+        ];
+        let mut mini = edit(&fields, 1);
+        prepare_edit(&mut mini).unwrap();
+        assert_eq!(
+            texts(&mini),
+            pairs(&[
+                ("model", "openai/gpt-image-1-mini"),
+                ("prompt", "p"),
+                ("moderation", "low")
+            ])
+        );
+        assert_eq!(mini.input_fidelity, None, "priced without the high-fidelity surcharge");
+
+        // `gpt-image-1.5` takes both fidelities
+        let mut full = edit(
+            &[
+                ("model", "gpt-image-1.5"),
+                ("prompt", "p"),
+                ("input_fidelity", "high"),
+                ("partial_images", "1"),
+            ],
+            1,
+        );
+        prepare_edit(&mut full).unwrap();
+        assert_eq!(
+            texts(&full),
+            pairs(&[("model", "gpt-image-1.5"), ("prompt", "p"), ("input_fidelity", "high")])
+        );
+        assert_eq!(full.input_fidelity.as_deref(), Some("high"));
     }
 }
