@@ -14,6 +14,9 @@ const MAX_N: u32 = 10;
 /// Accepted `quality` values
 const QUALITIES: [&str; 4] = ["low", "medium", "high", "auto"];
 
+/// Accepted `response_format` values
+const RESPONSE_FORMATS: [&str; 2] = ["url", "b64_json"];
+
 /// Accepted `input_fidelity` values
 const INPUT_FIDELITIES: [&str; 2] = ["high", "low"];
 
@@ -46,6 +49,9 @@ pub struct ImageEditRequest {
     pub size: Option<String>,
     /// Requested input fidelity, if any
     pub input_fidelity: Option<String>,
+    /// Requested response format, if any (`url` or `b64_json`). Never
+    /// forwarded to a GPT Image model, which always returns base64
+    pub response_format: Option<String>,
     /// Number of input images (`image[]` or `image` parts)
     pub image_count: usize,
     /// Whether a mask image was sent
@@ -92,6 +98,7 @@ impl ImageEditRequest {
         let mut quality = None;
         let mut size = None;
         let mut input_fidelity = None;
+        let mut response_format = None;
         let mut image_count = 0;
         let mut has_mask = false;
 
@@ -104,6 +111,7 @@ impl ImageEditRequest {
                 "quality" => quality = Some(text(part)?),
                 "size" => size = Some(text(part)?),
                 "input_fidelity" => input_fidelity = Some(text(part)?),
+                "response_format" => response_format = Some(text(part)?),
                 "n" => {
                     let value = text(part)?;
                     n = value
@@ -138,6 +146,7 @@ impl ImageEditRequest {
         }
         check_choice("quality", quality.as_deref(), &QUALITIES)?;
         check_choice("input_fidelity", input_fidelity.as_deref(), &INPUT_FIDELITIES)?;
+        check_choice("response_format", response_format.as_deref(), &RESPONSE_FORMATS)?;
 
         Ok(Self {
             model,
@@ -146,6 +155,7 @@ impl ImageEditRequest {
             quality,
             size,
             input_fidelity,
+            response_format,
             image_count,
             has_mask,
             parts,

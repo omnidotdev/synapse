@@ -134,6 +134,15 @@ impl Server {
             // Marked up by the vendor the provider calls, like its BYOK key
             let charged_usd = self.charge(context, vendor, base_cost);
             self.record_usage(context, pname, model_id, char_count, &request_id);
+            // Reported in the response's cost headers, exactly as it is
+            // debited
+            if context.billing_identity.is_some() {
+                synapse_core::record_cost(
+                    &context.parts.extensions,
+                    synapse_billing::round_up_to_ledger_precision(charged_usd),
+                    base_cost,
+                );
+            }
             Self::settle_spend(context, held, pname, model_id, charged_usd).await;
             synapse_core::report_served_usage(
                 &context.parts.extensions,

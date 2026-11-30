@@ -303,3 +303,83 @@ async fn the_client_reads_every_charge_id() {
         assert!(settled.contains(id), "{id} in {settled:?}");
     }
 }
+
+/// The amount of the one settlement debit Aether received
+async fn settled_amount(aether: &MockServer) -> f64 {
+    let bodies: Vec<serde_json::Value> = aether
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/holds/settle"))
+        .filter_map(|r| serde_json::from_slice(&r.body).ok())
+        .collect();
+    assert_eq!(bodies.len(), 1, "one settlement debit");
+    bodies[0]["amount"].as_f64().unwrap()
+}
+
+fn cost_header(response: &reqwest::Response, name: &str) -> f64 {
+    response
+        .headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("a {name} header"))
+}
+
+/// The cost headers a response carries, which its settlement debit must equal
+async fn assert_cost_matches_debit(response: &reqwest::Response, aether: &MockServer, provider_cost_usd: f64) {
+    let cost = cost_header(response, "x-synapse-cost-usd");
+    let credits = cost_header(response, "x-synapse-credits");
+    let provider = cost_header(response, "x-synapse-provider-cost-usd");
+
+    assert!(cost > 0.0);
+    assert!(
+        (settled_amount(aether).await - cost).abs() < 1e-9,
+        "debited what it reports"
+    );
+    assert!((credits - cost * 100.0).abs() < 1e-6, "credits are cents");
+    assert!((provider - provider_cost_usd).abs() < 1e-9, "{provider}");
+}
+
+#[tokio::test]
+async fn a_speech_synthesis_reports_its_cost_at_the_model_price() {
+    let mock = MockLlm::start().await.unwrap();
+    let api = mock_api().await;
+
+    for (model, per_mchar) in [("tts-1", 15.0), ("tts-1-hd", 30.0)] {
+        let aether = mock_aether().await;
+        let server = server(&mock, &api, &aether).await;
+        let response = post(
+            &server,
+            "/v1/audio/speech",
+            &serde_json::json!({ "model": format!("mock/{model}"), "input": "hello there", "voice": "alloy" }),
+        )
+        .await;
+
+        // 11 characters at the model's published price per million
+        assert_cost_matches_debit(&response, &aether, 11.0 * per_mchar / 1_000_000.0).await;
+        assert_eq!(charge_header(&response), Some(settled_key(&aether).await));
+    }
+}
+
+#[tokio::test]
+async fn a_gpt_image_generation_reports_its_cost_and_debits_it() {
+    let mock = MockLlm::start().await.unwrap();
+    let (api, aether) = (mock_api().await, mock_aether().await);
+    let server = server(&mock, &api, &aether).await;
+
+    let response = post(
+        &server,
+        "/v1/images/generations",
+        &serde_json::json!({ "model": "mock/gpt-image-1-mini", "prompt": "a fox", "quality": "low", "size": "1024x1024" }),
+    )
+    .await;
+
+    // No usage reported: the low 1024x1024 image ($0.005) plus 2 prompt
+    // tokens at $2/M
+    assert_cost_matches_debit(&response, &aether, 0.005 + 2.0 * 2.0 / 1_000_000.0).await;
+    assert_eq!(charge_header(&response), Some(settled_key(&aether).await));
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert!(body["data"][0]["b64_json"].is_string());
+}

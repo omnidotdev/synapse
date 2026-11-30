@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 /// Image generation request following `OpenAI` API format
+///
+/// Only the fields a caller sets are sent upstream, translated for the
+/// model first (see `params`): models disagree on which parameters they
+/// accept, so no default is filled in for them
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ImageRequest {
     /// Text description of the desired image
@@ -11,37 +15,38 @@ pub struct ImageRequest {
     #[serde(default = "default_n")]
     pub n: u32,
     /// Size of generated images (e.g. "1024x1024")
-    #[serde(default = "default_size")]
-    pub size: String,
-    /// Quality of generated images ("standard" or "hd")
-    #[serde(default = "default_quality")]
-    pub quality: String,
-    /// Response format ("url" or "`b64_json`")
-    #[serde(default = "default_response_format")]
-    pub response_format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    /// Quality of generated images (`low`, `medium`, `high`, `auto` on GPT
+    /// Image; `standard` or `hd` on DALL-E 3)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    /// Response format (`url` or `b64_json`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<String>,
+    /// DALL-E 3 style (`vivid` or `natural`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    /// GPT Image background (`auto`, `transparent`, `opaque`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    /// GPT Image output format (`png`, `jpeg`, `webp`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<String>,
+    /// GPT Image output compression for `jpeg` and `webp` (0 to 100)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_compression: Option<u8>,
+    /// GPT Image moderation level (`auto` or `low`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation: Option<String>,
     /// Unique identifier for the end user (optional)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
 }
 
 /// Default number of images to generate
-fn default_n() -> u32 {
+const fn default_n() -> u32 {
     1
-}
-
-/// Default image size
-fn default_size() -> String {
-    "1024x1024".to_string()
-}
-
-/// Default image quality
-fn default_quality() -> String {
-    "standard".to_string()
-}
-
-/// Default response format
-fn default_response_format() -> String {
-    "url".to_string()
 }
 
 /// Single image entry in the response
