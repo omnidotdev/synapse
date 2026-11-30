@@ -560,6 +560,40 @@ mod key_tests {
         );
     }
 
+    /// Model ids sent upstream on `upstream`
+    async fn models_sent(upstream: &MockServer, field: &str) -> Vec<String> {
+        upstream
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+            .filter_map(|body| body[field].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_provider_prefix_is_never_sent_upstream() {
+        let upstream = MockServer::start().await;
+        mount_audio(&upstream).await;
+        let server = openai(&upstream);
+        for model in ["openai/tts-1", "tts-1"] {
+            server.synthesize(request(model), &context(None, &[])).await.unwrap();
+        }
+        assert_eq!(models_sent(&upstream, "model").await, vec!["tts-1", "tts-1"]);
+
+        let upstream = MockServer::start().await;
+        mount_audio(&upstream).await;
+        elevenlabs(&upstream)
+            .synthesize(
+                request("elevenlabs/eleven_multilingual_v2"),
+                &context(Some(BillingMode::Byok), &[("elevenlabs", "byok-elevenlabs")]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(models_sent(&upstream, "model_id").await, vec!["eleven_multilingual_v2"]);
+    }
+
     #[tokio::test]
     async fn request_without_a_billing_identity_runs_on_the_configured_key() {
         let upstream = MockServer::start().await;
