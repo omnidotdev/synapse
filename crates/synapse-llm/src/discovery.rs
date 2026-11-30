@@ -116,7 +116,6 @@ fn static_anthropic_models() -> Vec<String> {
         "claude-opus-4-7",
         "claude-opus-4-6",
         "claude-sonnet-4-6",
-        "claude-sonnet-4-5-20250929",
         "claude-haiku-4-5-20251001",
     ]
     .into_iter()
@@ -197,4 +196,21 @@ async fn fetch_bedrock_models(bedrock_config: &synapse_config::BedrockConfig) ->
         .collect();
 
     Ok(models)
+}
+
+#[cfg(test)]
+mod retired_model_tests {
+    use synapse_core::lifecycle::shut_down_before_today;
+
+    #[test]
+    fn the_static_anthropic_catalog_lists_no_retired_model() {
+        for model in super::static_anthropic_models() {
+            let past = shut_down_before_today(&model);
+            assert!(
+                past.is_none(),
+                "{model} was retired on {:?}; remove it from the catalog",
+                past.map(|s| s.date)
+            );
+        }
+    }
 }

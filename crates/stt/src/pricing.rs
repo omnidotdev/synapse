@@ -63,6 +63,10 @@ const GPT_4O_MINI_TRANSCRIBE: SttPrice = SttPrice {
     }),
 };
 
+/// Every billable `OpenAI` model here, for checks against provider shutdowns
+#[cfg(test)]
+pub const PRICED_MODELS: &[&str] = &["whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"];
+
 /// Price of a bare model id (no `provider/` prefix) served by `vendor`, if it
 /// is billable
 pub fn stt_price(vendor: &str, model: &str) -> Option<&'static SttPrice> {
@@ -176,5 +180,18 @@ mod tests {
     fn the_estimate_assumes_16_kilobytes_per_second() {
         let whisper = stt_price("openai", "whisper-1").unwrap();
         assert!(close(whisper.estimate_usd(160_000), 0.001));
+    }
+
+    #[test]
+    fn no_priced_model_is_retired() {
+        for model in PRICED_MODELS {
+            assert!(stt_price("openai", model).is_some(), "{model} is listed but unpriced");
+            let past = synapse_core::lifecycle::shut_down_before_today(model);
+            assert!(
+                past.is_none(),
+                "{model} was retired on {:?}; remove its price",
+                past.map(|s| s.date)
+            );
+        }
     }
 }

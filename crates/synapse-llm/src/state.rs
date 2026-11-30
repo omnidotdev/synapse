@@ -832,6 +832,12 @@ impl LlmState {
         request: &CompletionRequest,
         context: &RequestContext,
     ) -> Result<(String, String, Arc<dyn Provider>, bool), LlmError> {
+        // A model its provider has retired is refused with its replacement,
+        // before any hold or provider call
+        if let Some(retired) = synapse_core::lifecycle::retired(model) {
+            return Err(LlmError::InvalidRequest(retired.message()));
+        }
+
         let policy = self.product_policy(context);
 
         // Check for virtual routing classes, gated on smart_routing entitlement

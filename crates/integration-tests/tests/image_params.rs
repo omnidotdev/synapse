@@ -61,7 +61,7 @@ async fn gpt_image_maps_dall_e_values_and_returns_a_requested_url_as_a_data_url(
     let (status, body) = generate(
         &server,
         serde_json::json!({
-            "model": "mock/gpt-image-1", "prompt": "a fox", "quality": "hd", "size": "1024x1792",
+            "model": "mock/gpt-image-2.6-flare", "prompt": "a fox", "quality": "hd", "size": "1024x1792",
             "response_format": "url"
         }),
     )
@@ -70,56 +70,13 @@ async fn gpt_image_maps_dall_e_values_and_returns_a_requested_url_as_a_data_url(
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         upstream(&mock),
-        serde_json::json!({ "model": "gpt-image-1", "prompt": "a fox", "n": 1, "quality": "high", "size": "1024x1536" })
+        serde_json::json!({ "model": "gpt-image-2.6-flare", "prompt": "a fox", "n": 1, "quality": "high", "size": "1024x1536" })
     );
     assert_eq!(
         body["data"][0]["url"],
         format!("data:image/png;base64,{MOCK_IMAGE_B64}")
     );
     assert!(body["data"][0].get("b64_json").is_none());
-}
-
-#[tokio::test]
-async fn dall_e_3_keeps_its_own_parameters() {
-    let mock = MockLlm::start().await.unwrap();
-    let server = server(&mock).await;
-
-    let (status, body) = generate(
-        &server,
-        serde_json::json!({
-            "model": "mock/dall-e-3", "prompt": "a fox", "quality": "hd", "size": "1792x1024",
-            "style": "natural", "response_format": "url"
-        }),
-    )
-    .await;
-
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        upstream(&mock),
-        serde_json::json!({
-            "model": "dall-e-3", "prompt": "a fox", "n": 1, "quality": "hd", "size": "1792x1024",
-            "style": "natural", "response_format": "url"
-        })
-    );
-    assert!(body["data"][0]["url"].is_string());
-}
-
-#[tokio::test]
-async fn dall_e_2_is_sent_no_quality() {
-    let mock = MockLlm::start().await.unwrap();
-    let server = server(&mock).await;
-
-    let (status, _) = generate(
-        &server,
-        serde_json::json!({ "model": "mock/dall-e-2", "prompt": "a fox", "size": "256x256", "quality": "standard" }),
-    )
-    .await;
-
-    assert_eq!(status, 200);
-    assert_eq!(
-        upstream(&mock),
-        serde_json::json!({ "model": "dall-e-2", "prompt": "a fox", "n": 1, "size": "256x256" })
-    );
 }
 
 #[tokio::test]
@@ -130,7 +87,7 @@ async fn an_unsupported_value_is_a_clear_400_before_the_provider_is_called() {
     for body in [
         serde_json::json!({ "model": "mock/gpt-image-1-mini", "prompt": "a fox", "size": "256x256" }),
         serde_json::json!({ "model": "mock/gpt-image-1-mini", "prompt": "a fox", "style": "vivid" }),
-        serde_json::json!({ "model": "mock/dall-e-3", "prompt": "a fox", "n": 2 }),
+        serde_json::json!({ "model": "mock/gpt-image-2.6-flare", "prompt": "a fox", "quality": "xhigh" }),
     ] {
         let (status, error) = generate(&server, body.clone()).await;
         assert_eq!(status, 400, "{body}");
@@ -164,4 +121,21 @@ async fn gpt_image_generation_forwards_its_own_optional_parameters() {
             "output_compression": 70
         })
     );
+}
+
+#[tokio::test]
+async fn a_retired_model_is_a_400_naming_its_replacement() {
+    let mock = MockLlm::start().await.unwrap();
+    let server = server(&mock).await;
+
+    for (model, replacement) in [
+        ("mock/dall-e-3", "gpt-image-2.6-flare"),
+        ("mock/gpt-image-1", "gpt-image-2.6-flare"),
+    ] {
+        let (status, error) = generate(&server, serde_json::json!({ "model": model, "prompt": "a fox" })).await;
+        assert_eq!(status, 400, "{model}");
+        let message = error["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(replacement), "{model}: {message}");
+    }
+    assert!(mock.image_generations().is_empty(), "never sent upstream");
 }

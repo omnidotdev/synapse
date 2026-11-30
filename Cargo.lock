@@ -4620,6 +4620,7 @@ dependencies = [
  "secrecy 0.10.3",
  "serde",
  "serde_json",
+ "synapse-core",
  "synapse-guardrails",
  "temp-env",
  "toml 1.1.2+spec-1.1.0",

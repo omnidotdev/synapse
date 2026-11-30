@@ -62,6 +62,12 @@ impl Server {
         request: TranscriptionRequest,
         context: &RequestContext,
     ) -> crate::error::Result<TranscriptionResponse> {
+        // A model its provider has retired is refused with its replacement,
+        // before any hold or provider call
+        if let Some(retired) = synapse_core::lifecycle::retired(&request.model) {
+            return Err(SttError::InvalidRequest(retired.message()));
+        }
+
         // Extract provider name from model (format: "provider/model")
         let (provider_name, _model_name) = request.model.split_once('/').unwrap_or(("", &request.model));
 

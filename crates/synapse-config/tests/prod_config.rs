@@ -185,23 +185,17 @@ fn prod_config_declares_product_model_policies() {
     }
 }
 
-/// Model ids Anthropic has retired (requests fail upstream); none may appear
-/// anywhere in the config
-const RETIRED_MODELS: &[&str] = &[
-    "anthropic/claude-sonnet-4-20250514",
-    "anthropic/claude-opus-4-20250514",
-    "anthropic/claude-opus-4-1-20250805",
-    "anthropic/claude-3-7-sonnet-20250219",
-    "anthropic/claude-3-5-sonnet-20241022",
-    "anthropic/claude-3-5-haiku-20241022",
-    "anthropic/claude-3-haiku-20240307",
+/// Retired model ids outside the provider shutdown table
+/// (`synapse_core::lifecycle`, which covers `OpenAI`, Anthropic, and Google)
+const OTHER_RETIRED_MODELS: &[&str] = &[
     // NVIDIA's catalog dropped it for moonshotai/kimi-k2.6 (404 upstream)
     "nvidia/moonshotai/kimi-k2.5",
 ];
 
-/// Deprecated upstream and retiring soon: may stay priced for direct keys
-/// until retirement, but never be a failover, routing, or product target
-const DEPRECATED_MODELS: &[&str] = &["anthropic/claude-sonnet-4-5-20250929"];
+/// A model whose provider shutdown date is already in the past
+fn retired(id: &str) -> bool {
+    OTHER_RETIRED_MODELS.contains(&id) || synapse_core::lifecycle::shut_down_before_today(id).is_some()
+}
 
 /// Failover and routing only ever land on current, priced models, and every
 /// failover group's first fallback crosses vendors
@@ -224,13 +218,20 @@ fn prod_config_failover_and_routing_use_current_priced_models() {
     // No retired id is priced (a priced retired model 404s upstream after
     // passing the spend check)
     for id in &priced {
-        assert!(!RETIRED_MODELS.contains(&id.as_str()), "{id} is retired but priced");
+        assert!(!retired(id), "{id} is retired but priced");
     }
 
     let current = |id: &str, role: &str| {
         assert!(priced.iter().any(|p| p == id), "{role} {id} is not priced");
-        assert!(!RETIRED_MODELS.contains(&id), "{role} {id} is retired");
-        assert!(!DEPRECATED_MODELS.contains(&id), "{role} {id} is deprecated");
+        assert!(!retired(id), "{role} {id} is retired");
+        // A failover, routing, or product target has no announced shutdown
+        // at all, so it never lands on a model about to retire
+        let shutdown = synapse_core::lifecycle::shutdown_of(id);
+        assert!(
+            shutdown.is_none(),
+            "{role} {id} shuts down on {:?}",
+            shutdown.map(|s| s.date)
+        );
     };
 
     let threshold = &config.llm.routing.threshold;

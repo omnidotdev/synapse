@@ -3,7 +3,7 @@ use synapse_config::{ImageGenProviderConfig, ImageGenProviderType};
 use synapse_core::RequestContext;
 
 #[cfg(feature = "billing")]
-use crate::pricing::{EstimateInput, GptImagePrice, gpt_image_price, per_image_price};
+use crate::pricing::{EstimateInput, GptImagePrice, gpt_image_price};
 use crate::{
     edit::ImageEditRequest,
     error::ImageGenError,
@@ -76,7 +76,7 @@ impl Server {
     /// Generate images using the appropriate provider
     ///
     /// Routes to a provider based on the model name in the request.
-    /// Model format: "provider/model" (e.g. "openai/dall-e-3").
+    /// Model format: "provider/model" (e.g. "openai/gpt-image-2.6-flare").
     /// If no provider prefix, uses the first configured provider. A managed
     /// request is priced from the model's published rates and refused when
     /// the model has none, like [`Self::edit`]
@@ -85,6 +85,12 @@ impl Server {
         request: &ImageRequest,
         context: &RequestContext,
     ) -> crate::error::Result<ImageResponse> {
+        // A model its provider has retired is refused with its replacement,
+        // before any hold or provider call
+        if let Some(retired) = synapse_core::lifecycle::retired(&request.model) {
+            return Err(ImageGenError::InvalidRequest(retired.message()));
+        }
+
         let provider = self.provider_for(&request.model)?;
         let mut context = context.clone();
         resolve_byok_key(&mut context, provider.key_provider())?;
@@ -126,7 +132,11 @@ impl Server {
         // Post-request billing: record usage and charge the actual cost
         #[cfg(feature = "billing")]
         {
-            let base_cost = managed.map_or(0.0, |(price, estimate)| price.served_usd(estimate, &response));
+            // Charged from the token usage the provider reports, else the
+            // estimate
+            let base_cost = managed.map_or(0.0, |(price, estimate)| {
+                response.usage.as_ref().map_or(estimate, |usage| price.usage_usd(usage))
+            });
             let billed = Billed {
                 provider_name: provider.name(),
                 vendor: provider.key_provider(),
@@ -155,6 +165,12 @@ impl Server {
         request: &ImageEditRequest,
         context: &RequestContext,
     ) -> crate::error::Result<ImageResponse> {
+        // A model its provider has retired is refused with its replacement,
+        // before any hold or provider call
+        if let Some(retired) = synapse_core::lifecycle::retired(&request.model) {
+            return Err(ImageGenError::InvalidRequest(retired.message()));
+        }
+
         let provider = self.provider_for(&request.model)?;
         let mut context = context.clone();
         resolve_byok_key(&mut context, provider.key_provider())?;
@@ -256,8 +272,7 @@ impl Server {
     /// the request is not managed, so nothing is charged)
     ///
     /// GPT Image models are estimated from their published per-image table
-    /// and charged from reported token usage; DALL-E models are charged their
-    /// flat per-image price
+    /// and charged from reported token usage
     ///
     /// # Errors
     ///
@@ -268,7 +283,7 @@ impl Server {
         context: &RequestContext,
         provider_name: &str,
         request: &ImageRequest,
-    ) -> crate::error::Result<Option<(GenerationPrice, f64)>> {
+    ) -> crate::error::Result<Option<(&'static GptImagePrice, f64)>> {
         let Some(identity) = context.billing_identity.as_ref() else {
             return Ok(None);
         };
@@ -277,25 +292,18 @@ impl Server {
         }
 
         let model = bare_model(&request.model);
-        if let Some(price) = gpt_image_price(model) {
-            let estimate = price.estimate_usd(&EstimateInput {
-                quality: request.quality.as_deref(),
-                size: request.size.as_deref(),
-                n: request.n,
-                input_images: 0,
-                high_fidelity: false,
-                prompt_chars: request.prompt.chars().count(),
-            });
-            return Ok(Some((GenerationPrice::GptImage(price), estimate)));
-        }
-
-        // Unset size and quality are priced at the provider's defaults
-        let size = request.size.as_deref().unwrap_or("1024x1024");
-        let quality = request.quality.as_deref().unwrap_or("standard");
-        let per_image = per_image_price(model, size, quality).ok_or_else(|| ImageGenError::ModelNotPriced {
+        let price = gpt_image_price(model).ok_or_else(|| ImageGenError::ModelNotPriced {
             model: format!("{provider_name}/{model}"),
         })?;
-        Ok(Some((GenerationPrice::PerImage, per_image * f64::from(request.n))))
+        let estimate = price.estimate_usd(&EstimateInput {
+            quality: request.quality.as_deref(),
+            size: request.size.as_deref(),
+            n: request.n,
+            input_images: 0,
+            high_fidelity: false,
+            prompt_chars: request.prompt.chars().count(),
+        });
+        Ok(Some((price, estimate)))
     }
 
     /// Reserve the estimated cost before serving: a hold on the credit
@@ -451,28 +459,6 @@ struct Billed<'a> {
     request_id: String,
 }
 
-/// How a managed generation's served cost is found
-#[cfg(feature = "billing")]
-#[derive(Debug, Clone, Copy)]
-enum GenerationPrice {
-    /// A GPT Image model, charged from the token usage the provider reports
-    GptImage(&'static GptImagePrice),
-    /// A flat per-image price, charged as estimated
-    PerImage,
-}
-
-#[cfg(feature = "billing")]
-impl GenerationPrice {
-    /// Upstream cost of a served generation: the reported token usage for a
-    /// GPT Image model, else the estimate
-    fn served_usd(self, estimate: f64, response: &ImageResponse) -> f64 {
-        match (self, response.usage.as_ref()) {
-            (Self::GptImage(price), Some(usage)) => price.usage_usd(usage),
-            _ => estimate,
-        }
-    }
-}
-
 /// Model id without its "provider/" prefix
 #[cfg(feature = "billing")]
 fn bare_model(model: &str) -> &str {
@@ -618,9 +604,22 @@ mod spend_tests {
         ctx
     }
 
-    /// One standard 1024x1024 DALL-E 3 image, a flat $0.04 upstream
+    /// One low-quality 1024x1024 `gpt-image-2.6-flare` image: $0.006 output
+    /// plus 3 prompt tokens at $5/M upstream, charged as estimated when the
+    /// provider reports no usage
     fn request() -> ImageRequest {
-        serde_json::from_value(serde_json::json!({ "prompt": "a receipt", "model": "openai/dall-e-3" })).unwrap()
+        serde_json::from_value(serde_json::json!({
+            "prompt": "a receipt", "model": "openai/gpt-image-2.6-flare", "quality": "low", "size": "1024x1024"
+        }))
+        .unwrap()
+    }
+
+    /// The credits `request()` costs at the 2.0 default product margin,
+    /// rounded up to the ledger like the charge
+    fn request_credits() -> f64 {
+        synapse_billing::usd_to_credits(synapse_billing::round_up_to_ledger_precision(
+            2.0 * (0.006 + 3.0 * 5.0 / 1_000_000.0),
+        ))
     }
 
     async fn forbid_wallet(aether: &MockServer) {
@@ -643,8 +642,6 @@ mod spend_tests {
             .await;
     }
 
-    // One standard 1024x1024 image is $0.04 upstream, $0.08 retail at the 2.0
-    // default product margin: 8 credits
     #[tokio::test]
     async fn allowance_product_is_checked_and_charged_in_credits_never_the_wallet() {
         let (provider, aether) = (MockServer::start().await, MockServer::start().await);
@@ -652,7 +649,7 @@ mod spend_tests {
         forbid_wallet(&aether).await;
         Mock::given(method("GET"))
             .and(path("/usage/myfi/organization/org_1/ai_credits/check"))
-            .and(query_param("additionalUsage", "8"))
+            .and(query_param("additionalUsage", request_credits().to_string()))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "allowed": true })))
             .expect(1)
             .mount(&aether)
@@ -660,7 +657,7 @@ mod spend_tests {
         Mock::given(method("POST"))
             .and(path("/usage/myfi/organization/org_1/ai_credits/record"))
             .and(wiremock::matchers::body_partial_json(
-                serde_json::json!({ "delta": 8.0 }),
+                serde_json::json!({ "delta": request_credits() }),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "eventId": "e" })))
             .expect(1)
@@ -977,10 +974,10 @@ mod spend_tests {
             .await;
     }
 
-    // 4,000 output tokens at gpt-image-1's $40/M plus 10 text input tokens at
-    // $5/M is $0.16005 upstream, $0.3201 at the 2.0 product margin
+    // 4,000 output tokens at the GPT Image 2 line's $30/M plus 10 text input
+    // tokens at $5/M is $0.12005 upstream, $0.2401 at the 2.0 product margin
     #[tokio::test]
-    async fn gpt_image_1_generation_is_charged_from_reported_usage() {
+    async fn gpt_image_2_generation_is_charged_from_reported_usage() {
         let (provider, aether) = (MockServer::start().await, MockServer::start().await);
         Mock::given(method("POST"))
             .and(path("/v1/images/generations"))
@@ -997,9 +994,9 @@ mod spend_tests {
             .expect(1)
             .mount(&provider)
             .await;
-        expect_wallet_charge(&aether, 0.3201, "openai/gpt-image-1").await;
+        expect_wallet_charge(&aether, 0.2401, "openai/gpt-image-2.6-sunburst").await;
         let request: ImageRequest = serde_json::from_value(serde_json::json!({
-            "prompt": "a fox", "model": "openai/gpt-image-1", "quality": "high"
+            "prompt": "a fox", "model": "openai/gpt-image-2.6-sunburst", "quality": "high"
         }))
         .unwrap();
 
@@ -1009,22 +1006,43 @@ mod spend_tests {
             .unwrap();
     }
 
-    // Two 512x512 DALL-E 2 images at $0.018 each are $0.036 upstream, $0.072
-    // at the 2.0 product margin
     #[tokio::test]
-    async fn dall_e_generation_is_charged_its_per_image_price() {
+    async fn a_retired_model_is_refused_with_its_replacement_before_billing() {
         let (provider, aether) = (MockServer::start().await, MockServer::start().await);
-        mount_provider(&provider, 1).await;
-        expect_wallet_charge(&aether, 0.072, "openai/dall-e-2").await;
-        let request: ImageRequest = serde_json::from_value(serde_json::json!({
-            "prompt": "a fox", "model": "openai/dall-e-2", "size": "512x512", "n": 2
-        }))
-        .unwrap();
+        Mock::given(path_regex(r"^/v1/"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&provider)
+            .await;
+        Mock::given(path_regex(r"^/(credits|usage)/"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&aether)
+            .await;
+        let request: ImageRequest =
+            serde_json::from_value(serde_json::json!({ "prompt": "a fox", "model": "openai/dall-e-3" })).unwrap();
 
-        server(&provider, &aether)
+        let err = server(&provider, &aether)
             .generate(&request, &context("creator", BillingMode::Managed))
             .await
-            .unwrap();
+            .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            err.client_message().contains("gpt-image-2.6-flare"),
+            "{}",
+            err.client_message()
+        );
+
+        let err = server(&provider, &aether)
+            .edit(
+                &edit_request("openai/gpt-image-1"),
+                &context("creator", BillingMode::Managed),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.client_message().contains("retired"), "{}", err.client_message());
     }
 
     fn edit_request(model: &str) -> ImageEditRequest {
@@ -1063,7 +1081,7 @@ mod spend_tests {
 
         let err = server(&provider, &aether)
             .edit(
-                &edit_request("openai/dall-e-2"),
+                &edit_request("openai/gpt-image-9"),
                 &context("creator", BillingMode::Managed),
             )
             .await
