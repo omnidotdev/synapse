@@ -210,7 +210,7 @@ async fn every_modality_reports_what_it_was_charged() {
     post(
         &server,
         "/v1/images/generations",
-        serde_json::json!({ "model": "mock/gpt-image-1.5", "prompt": "a fox", "n": 1, "size": "1024x1024" }),
+        serde_json::json!({ "model": "mock/gpt-image-2.6-sunburst", "prompt": "a fox", "n": 1, "size": "1024x1024" }),
     )
     .await;
 

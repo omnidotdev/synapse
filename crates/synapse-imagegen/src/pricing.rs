@@ -1,16 +1,16 @@
 //! Upstream prices for image models, used to bill managed image requests
 //!
 //! Source: the `OpenAI` API pricing page (Image tokens, Standard tier) and the
-//! image generation guide's cost section, read 2026-11-13 and, for the GPT
-//! Image 2 line, 2026-11-30:
+//! image generation guide's cost section, read 2026-11-30:
 //! <https://developers.openai.com/api/docs/pricing>
 //! <https://developers.openai.com/api/docs/guides/image-generation#calculating-costs>
 //!
 //! Only models listed here are billable on Omni's key; a managed generation
 //! or edit for any other model is refused before the provider is called.
 //! A model its provider has retired (see `synapse_core::lifecycle`) is
-//! removed from this table: `gpt-image-1`, `dall-e-2`, and `dall-e-3` are
-//! retired and no longer priced
+//! removed from this table: `gpt-image-1`, `gpt-image-1-mini`,
+//! `gpt-image-1.5`, `dall-e-2`, and `dall-e-3` are retired and no longer
+//! priced, leaving the GPT Image 2 line
 //!
 //! A request is held at an upper bound of what it can cost before it is sent
 //! and charged from the usage `OpenAI` reports once served, so the hold must
@@ -22,34 +22,15 @@ use crate::types::ImageUsage;
 /// Tokens in one million
 const PER_MTOK: f64 = 1_000_000.0;
 
-/// Worst-case low-fidelity input tokens for one reference image
+/// Worst-case input tokens for one reference image
 ///
-/// `OpenAI` publishes input image tokenization only for GPT Image 1: shortest
-/// side scaled to 512px, 65 base tokens plus 129 per 512px tile. An image with
-/// an aspect ratio up to 3:1 spans at most 3 tiles, so 65 + 3 * 129. Used for
-/// the pre-request estimate only; the charge uses the usage `OpenAI` reports
-const ESTIMATED_INPUT_IMAGE_TOKENS: u64 = 65 + 3 * 129;
-
-/// Extra input tokens per reference image at `input_fidelity=high` (the
-/// published worst case, for portrait or landscape inputs)
-const ESTIMATED_HIGH_FIDELITY_EXTRA_TOKENS: u64 = 6240;
-
-/// Headroom over `OpenAI`'s output token calculator
-///
-/// The calculator is an estimate: `gpt-image-2.6-flare` at low quality and
-/// 1024x1024 reported 824 output tokens on 2026-11-30 where the calculator
-/// gives 823. Five percent covers that rounding with room to spare
-const CALCULATOR_HEADROOM: f64 = 1.05;
-
-/// Sizes the gateway sends (`params::prepare` refuses any other), in the
-/// column order of the published per-image tables: square, portrait,
-/// landscape
-const SIZES: [(u32, u32); 3] = [(1024, 1024), (1024, 1536), (1536, 1024)];
-
-/// Output tokens per image for the models before `gpt-image-2`, by quality
-/// (low, medium, high) and size (as [`SIZES`]), from the guide's
-/// "Output tokens per image" table
-const LEGACY_OUTPUT_TOKENS: [[u64; 3]; 3] = [[272, 408, 400], [1056, 1584, 1568], [4160, 6240, 6208]];
+/// The GPT Image 2 line reads every input image at high fidelity. `OpenAI`
+/// publishes input image tokenization only for GPT Image 1: shortest side
+/// scaled to 512px, 65 base tokens plus 129 per 512px tile (at most 3 tiles
+/// for an aspect ratio up to 3:1), plus 6240 at high fidelity for a portrait
+/// or landscape input, the published worst case. Used for the hold only; the
+/// charge uses the usage `OpenAI` reports
+const ESTIMATED_INPUT_IMAGE_TOKENS: u64 = 65 + 3 * 129 + 6240;
 
 /// Text input tokens the provider adds around a prompt
 ///
@@ -58,27 +39,16 @@ const LEGACY_OUTPUT_TOKENS: [[u64; 3]; 3] = [[272, 408, 400], [1056, 1584, 1568]
 /// input costs a few millionths of a dollar
 const PROMPT_OVERHEAD_TOKENS: usize = 64;
 
-/// How a model's output tokens are known before the request is sent
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum OutputEstimate {
-    /// Published per-image costs and output tokens (models before
-    /// `gpt-image-2`), by quality (low, medium, high) and size (as
-    /// [`SIZES`]). The dearer of the two is held, since a model's per-image
-    /// cost and its token count at its rate do not always agree
-    Table {
-        /// Per-image output cost in USD
-        per_image: [[f64; 3]; 3],
-    },
-    /// `OpenAI`'s published output token calculator (the GPT Image 2 line):
-    /// a tile grid per quality (low, medium, high) scaled by the pixel count,
-    /// then a per-quality multiplier
-    Calculator {
-        /// Tiles along the long edge, by quality
-        grid: [u32; 3],
-        /// Multiplier applied to the token count, by quality
-        multiplier: [f64; 3],
-    },
-}
+/// Headroom over `OpenAI`'s output token calculator
+///
+/// The calculator is an estimate: `gpt-image-2.6-flare` at low quality and
+/// 1024x1024 reported 824 output tokens on 2026-11-30 where the calculator
+/// gives 823. Five percent covers that rounding with room to spare
+const CALCULATOR_HEADROOM: f64 = 1.05;
+
+/// Sizes the gateway sends (`params::prepare` refuses any other): square,
+/// portrait, landscape
+const SIZES: [(u32, u32); 3] = [(1024, 1024), (1024, 1536), (1536, 1024)];
 
 /// Prices for one GPT Image model in USD
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,39 +57,15 @@ pub struct GptImagePrice {
     pub text_input_per_mtok: f64,
     /// Image input, per million tokens
     pub image_input_per_mtok: f64,
-    /// Text output, per million tokens (`None` when unpublished, billed at the
-    /// image output rate)
-    pub text_output_per_mtok: Option<f64>,
-    /// Image output, per million tokens
+    /// Image output, per million tokens (text output, which no model
+    /// publishes a rate for, is billed at it too)
     pub image_output_per_mtok: f64,
-    /// How output tokens are estimated before a request is sent
-    pub output: OutputEstimate,
-    /// Whether every input image is processed at high fidelity, whatever the
-    /// request asks (the GPT Image 2 line)
-    pub always_high_fidelity: bool,
+    /// `OpenAI`'s published output token calculator: tiles along the long
+    /// edge by quality (low, medium, high), scaled by the pixel count
+    pub grid: [u32; 3],
+    /// Multiplier the calculator applies to the token count, by quality
+    pub multiplier: [f64; 3],
 }
-
-const GPT_IMAGE_1_5: GptImagePrice = GptImagePrice {
-    text_input_per_mtok: 5.00,
-    image_input_per_mtok: 8.00,
-    text_output_per_mtok: Some(10.00),
-    image_output_per_mtok: 32.00,
-    output: OutputEstimate::Table {
-        per_image: [[0.009, 0.013, 0.013], [0.034, 0.05, 0.05], [0.133, 0.2, 0.2]],
-    },
-    always_high_fidelity: false,
-};
-
-const GPT_IMAGE_1_MINI: GptImagePrice = GptImagePrice {
-    text_input_per_mtok: 2.00,
-    image_input_per_mtok: 2.50,
-    text_output_per_mtok: None,
-    image_output_per_mtok: 8.00,
-    output: OutputEstimate::Table {
-        per_image: [[0.005, 0.006, 0.006], [0.011, 0.015, 0.015], [0.036, 0.052, 0.052]],
-    },
-    always_high_fidelity: false,
-};
 
 /// Token rates shared by the GPT Image 2 line, which differ only in how many
 /// output tokens a quality uses
@@ -127,10 +73,9 @@ const fn gpt_image_2_line(grid: [u32; 3], multiplier: [f64; 3]) -> GptImagePrice
     GptImagePrice {
         text_input_per_mtok: 5.00,
         image_input_per_mtok: 8.00,
-        text_output_per_mtok: None,
         image_output_per_mtok: 30.00,
-        output: OutputEstimate::Calculator { grid, multiplier },
-        always_high_fidelity: true,
+        grid,
+        multiplier,
     }
 }
 
@@ -147,8 +92,6 @@ const GPT_IMAGE_2_6: GptImagePrice = gpt_image_2_line([16, 24, 48], [4.2, 3.3, 1
 /// Every billable image model, for checks against provider shutdowns
 #[cfg(test)]
 pub const PRICED_MODELS: &[&str] = &[
-    "gpt-image-1.5",
-    "gpt-image-1-mini",
     "gpt-image-2",
     "gpt-image-2.5-sunburst",
     "gpt-image-2.5-flare",
@@ -159,8 +102,6 @@ pub const PRICED_MODELS: &[&str] = &[
 /// Prices for a bare model id (no `provider/` prefix), if it is billable
 pub fn gpt_image_price(model: &str) -> Option<&'static GptImagePrice> {
     match model {
-        "gpt-image-1.5" => Some(&GPT_IMAGE_1_5),
-        "gpt-image-1-mini" => Some(&GPT_IMAGE_1_MINI),
         "gpt-image-2" => Some(&GPT_IMAGE_2),
         "gpt-image-2.5-sunburst" | "gpt-image-2.5-flare" => Some(&GPT_IMAGE_2_5),
         "gpt-image-2.6-sunburst" | "gpt-image-2.6-flare" => Some(&GPT_IMAGE_2_6),
@@ -179,8 +120,6 @@ pub struct EstimateInput<'a> {
     pub n: u32,
     /// Input images sent (references plus any mask)
     pub input_images: u32,
-    /// Whether `input_fidelity=high` was requested
-    pub high_fidelity: bool,
     /// Prompt length in UTF-8 bytes. A token covers at least one byte, so
     /// this bounds the prompt's tokens from above
     pub prompt_bytes: usize,
@@ -209,23 +148,11 @@ fn calculator_tokens(grid: u32, multiplier: f64, (width, height): (u32, u32)) ->
 
 impl GptImagePrice {
     /// Output cost of one image at an explicit quality row and size column
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
+    #[allow(clippy::cast_precision_loss)]
     fn output_cost(&self, quality: usize, size: usize) -> f64 {
-        match self.output {
-            OutputEstimate::Table { per_image } => {
-                let tokens = LEGACY_OUTPUT_TOKENS[quality][size] as f64;
-                per_image[quality][size].max(tokens * self.image_output_per_mtok / PER_MTOK)
-            }
-            OutputEstimate::Calculator { grid, multiplier } => {
-                let tokens = calculator_tokens(grid[quality], multiplier[quality], SIZES[size]);
-                let held = (tokens as f64 * CALCULATOR_HEADROOM).ceil();
-                held * self.image_output_per_mtok / PER_MTOK
-            }
-        }
+        let tokens = calculator_tokens(self.grid[quality], self.multiplier[quality], SIZES[size]);
+        let held = (tokens as f64 * CALCULATOR_HEADROOM).ceil();
+        held * self.image_output_per_mtok / PER_MTOK
     }
 
     /// Per-image output cost, at the most expensive option for `auto` or an
@@ -252,14 +179,7 @@ impl GptImagePrice {
     /// Upstream cost upper bound for a request before it is sent
     pub fn estimate_usd(&self, input: &EstimateInput<'_>) -> f64 {
         let output = self.per_image_cost(input.quality, input.size) * f64::from(input.n);
-
-        let per_input_image = ESTIMATED_INPUT_IMAGE_TOKENS
-            + if input.high_fidelity || self.always_high_fidelity {
-                ESTIMATED_HIGH_FIDELITY_EXTRA_TOKENS
-            } else {
-                0
-            };
-        let image_tokens = per_input_image * u64::from(input.input_images);
+        let image_tokens = ESTIMATED_INPUT_IMAGE_TOKENS * u64::from(input.input_images);
         let text_tokens = input.prompt_bytes + PROMPT_OVERHEAD_TOKENS;
 
         #[allow(clippy::cast_precision_loss)]
@@ -273,9 +193,10 @@ impl GptImagePrice {
     /// Upstream cost of a served request from the token usage `OpenAI`
     /// reports
     ///
-    /// Without a modality breakdown every token is billed at the dearer image
-    /// rate, and cached input is billed at the full rate, so a charge never
-    /// falls below what the provider bills
+    /// Without a modality breakdown every input token is billed at the dearer
+    /// image rate, and cached input is billed at the full rate, so a charge
+    /// never falls below what the provider bills. Output tokens of either
+    /// modality are billed at the image output rate
     #[allow(clippy::cast_precision_loss)]
     pub fn usage_usd(&self, usage: &ImageUsage) -> f64 {
         let input = usage.input_tokens_details.as_ref().map_or_else(
@@ -288,16 +209,13 @@ impl GptImagePrice {
             },
         );
 
-        let text_output_rate = self.text_output_per_mtok.unwrap_or(self.image_output_per_mtok);
-        let output = usage.output_tokens_details.as_ref().map_or_else(
-            || usage.output_tokens as f64 * self.image_output_per_mtok,
-            |details| {
-                (details.image_tokens as f64).mul_add(
-                    self.image_output_per_mtok,
-                    details.text_tokens as f64 * text_output_rate,
-                )
-            },
-        );
+        let output_tokens = usage
+            .output_tokens_details
+            .as_ref()
+            .map_or(usage.output_tokens, |details| {
+                (details.image_tokens + details.text_tokens).max(usage.output_tokens)
+            });
+        let output = output_tokens as f64 * self.image_output_per_mtok;
 
         (input + output) / PER_MTOK
     }
@@ -321,7 +239,6 @@ mod tests {
     /// published widget, raised to any larger usage seen live
     fn reported_output_tokens(model: &str) -> [[u64; 3]; 3] {
         match model {
-            "gpt-image-1.5" | "gpt-image-1-mini" => LEGACY_OUTPUT_TOKENS,
             "gpt-image-2" => [[196, 158, 158], [1756, 1372, 1372], [7024, 5488, 5488]],
             "gpt-image-2.5-sunburst" | "gpt-image-2.5-flare" => [[196, 158, 158], [439, 343, 343], [1756, 1372, 1372]],
             // Low 1024x1024 reported 824 on 2026-11-30 (the calculator says 823)
@@ -332,23 +249,12 @@ mod tests {
         }
     }
 
-    /// The published per-image cost, where a model has one
-    fn published_per_image(model: &str) -> Option<[[f64; 3]; 3]> {
-        match model {
-            "gpt-image-1.5" => Some([[0.009, 0.013, 0.013], [0.034, 0.05, 0.05], [0.133, 0.2, 0.2]]),
-            "gpt-image-1-mini" => Some([[0.005, 0.006, 0.006], [0.011, 0.015, 0.015], [0.036, 0.052, 0.052]]),
-            "gpt-image-2" => Some([[0.006, 0.005, 0.005], [0.053, 0.041, 0.041], [0.211, 0.165, 0.165]]),
-            _ => None,
-        }
-    }
-
     /// What a served request settles at: its reported usage billed at the
-    /// model's rates, or the published per-image cost when that is dearer
-    #[allow(clippy::cast_precision_loss)]
+    /// model's rates
     fn settled_usd(model: &str, quality: usize, size: usize, n: u32, input_image_tokens: u64, text_tokens: u64) -> f64 {
         let price = gpt_image_price(model).unwrap();
         let output_tokens = reported_output_tokens(model)[quality][size] * u64::from(n);
-        let usage = ImageUsage {
+        price.usage_usd(&ImageUsage {
             input_tokens: input_image_tokens + text_tokens,
             output_tokens,
             total_tokens: input_image_tokens + text_tokens + output_tokens,
@@ -360,22 +266,17 @@ mod tests {
                 image_tokens: output_tokens,
                 text_tokens: 0,
             }),
-        };
-        let by_usage = price.usage_usd(&usage);
-        published_per_image(model).map_or(by_usage, |table| {
-            let input = by_usage - output_tokens as f64 * price.image_output_per_mtok / PER_MTOK;
-            by_usage.max(input + table[quality][size] * f64::from(n))
         })
     }
 
     #[test]
     fn only_published_gpt_image_models_are_priced() {
-        assert!(gpt_image_price("gpt-image-1.5").is_some());
-        assert!(gpt_image_price("gpt-image-1-mini").is_some());
+        assert!(gpt_image_price("gpt-image-2").is_some());
         assert!(gpt_image_price("gpt-image-2.6-flare").is_some());
-        assert!(gpt_image_price("gpt-image-1").is_none(), "retired");
-        assert!(gpt_image_price("openai/gpt-image-1.5").is_none());
-        assert!(gpt_image_price("dall-e-3").is_none());
+        for retired in ["gpt-image-1", "gpt-image-1-mini", "gpt-image-1.5", "dall-e-3"] {
+            assert!(gpt_image_price(retired).is_none(), "{retired} is retired");
+        }
+        assert!(gpt_image_price("openai/gpt-image-2.6-flare").is_none());
         assert!(gpt_image_price("gpt-image-3").is_none());
     }
 
@@ -400,8 +301,9 @@ mod tests {
         assert_eq!(calculator_tokens(24, 3.3, (1024, 1536)), 1132);
         assert_eq!(calculator_tokens(48, 1.0, (1024, 1024)), 1756);
 
-        // gpt-image-2's per-image table is its calculator at $30 per million
-        let table = published_per_image("gpt-image-2").unwrap();
+        // gpt-image-2's published per-image table is its calculator at $30
+        // per million
+        let table = [[0.006, 0.005, 0.005], [0.053, 0.041, 0.041], [0.211, 0.165, 0.165]];
         for (q, grid) in [16, 48, 96].into_iter().enumerate() {
             for (s, &size) in SIZES.iter().enumerate() {
                 #[allow(clippy::cast_precision_loss)]
@@ -448,16 +350,13 @@ mod tests {
                             size,
                             n,
                             input_images,
-                            high_fidelity: false,
                             prompt_bytes: prompt.len(),
                         });
                         // Input images at the published high-fidelity worst
-                        // case, which the GPT Image 2 line always uses
-                        let per_image = if price.always_high_fidelity { 452 + 6240 } else { 452 };
-                        // The prompt reported 12 text tokens live
+                        // case; the prompt reported 12 text tokens live
                         for q in pick(quality, &QUALITIES) {
                             for s in pick(size, &SIZE_NAMES) {
-                                let settled = settled_usd(model, q, s, n, per_image * u64::from(input_images), 12);
+                                let settled = settled_usd(model, q, s, n, (452 + 6240) * u64::from(input_images), 12);
                                 assert!(
                                     held >= settled,
                                     "{model} {quality:?} {size:?} n={n} images={input_images}: held {held} < settled {settled}"
@@ -473,15 +372,13 @@ mod tests {
     #[test]
     fn gpt_image_2_6_low_holds_its_live_usage() {
         // gpt-image-2.6-flare at low quality and 1024x1024 reported 824 image
-        // output and 12 text input tokens on 2026-11-30, which the old
-        // per-image table held at about a quarter of
+        // output and 12 text input tokens on 2026-11-30
         let price = gpt_image_price("gpt-image-2.6-flare").unwrap();
         let held = price.estimate_usd(&EstimateInput {
             quality: Some("low"),
             size: Some("1024x1024"),
             n: 1,
             input_images: 0,
-            high_fidelity: false,
             prompt_bytes: "a small blue square on white".len(),
         });
         let settled = (824.0 * 30.0 + 12.0 * 5.0) / PER_MTOK;
@@ -497,7 +394,6 @@ mod tests {
             size,
             n: 1,
             input_images: 0,
-            high_fidelity: false,
             prompt_bytes: 0,
         };
         for model in PRICED_MODELS {
@@ -512,84 +408,55 @@ mod tests {
         }
     }
 
-    // Four references at high fidelity: 4 * (452 + 6240) image tokens at $8/M
-    // and a 100-byte prompt plus 64 tokens of overhead at $5/M, on top of one
-    // medium square image
+    // Four references: 4 * (452 + 6240) image tokens at $8/M, and a 100-byte
+    // prompt plus 64 tokens of overhead at $5/M, on top of one medium square
+    // image (1449 tokens plus 5% headroom, so 1522, at $30/M)
     #[test]
     fn reference_images_and_prompt_are_estimated_as_input_tokens() {
-        let price = gpt_image_price("gpt-image-1.5").unwrap();
+        let price = gpt_image_price("gpt-image-2.6-sunburst").unwrap();
         let input = EstimateInput {
             quality: Some("medium"),
             size: Some("1024x1024"),
             n: 1,
             input_images: 4,
-            high_fidelity: true,
             prompt_bytes: 100,
         };
-        let expected = 0.034 + (4.0 * 6692.0 * 8.0 + 164.0 * 5.0) / PER_MTOK;
+        let expected = (1522.0 * 30.0 + 4.0 * 6692.0 * 8.0 + 164.0 * 5.0) / PER_MTOK;
         assert!(close(price.estimate_usd(&input), expected));
-
-        let low = EstimateInput {
-            high_fidelity: false,
-            ..input
-        };
-        let expected_low = 0.034 + (4.0 * 452.0 * 8.0 + 164.0 * 5.0) / PER_MTOK;
-        assert!(close(price.estimate_usd(&low), expected_low));
-
-        // The GPT Image 2 line reads every input at high fidelity
-        let line = gpt_image_price("gpt-image-2.6-sunburst").unwrap();
-        assert!(close(line.estimate_usd(&low), line.estimate_usd(&input)));
-    }
-
-    #[test]
-    fn gpt_image_2_usage_is_billed_at_its_token_rates() {
-        let price = gpt_image_price("gpt-image-2.6-sunburst").unwrap();
-        let usage = ImageUsage {
-            input_tokens: 50,
-            output_tokens: 4160,
-            total_tokens: 4210,
-            input_tokens_details: Some(TokenDetails {
-                image_tokens: 0,
-                text_tokens: 50,
-            }),
-            output_tokens_details: None,
-        };
-        let expected = (50.0 * 5.0 + 4160.0 * 30.0) / PER_MTOK;
-        assert!(close(price.usage_usd(&usage), expected));
     }
 
     #[test]
     fn usage_is_billed_per_modality_at_published_token_rates() {
-        let price = gpt_image_price("gpt-image-1.5").unwrap();
+        let price = gpt_image_price("gpt-image-2.6-sunburst").unwrap();
         let usage = ImageUsage {
             input_tokens: 10_050,
-            output_tokens: 1056,
-            total_tokens: 11_106,
+            output_tokens: 1756,
+            total_tokens: 11_806,
             input_tokens_details: Some(TokenDetails {
                 image_tokens: 10_000,
                 text_tokens: 50,
             }),
             output_tokens_details: None,
         };
-        let expected = (10_000.0 * 8.0 + 50.0 * 5.0 + 1056.0 * 32.0) / PER_MTOK;
+        let expected = (10_000.0 * 8.0 + 50.0 * 5.0 + 1756.0 * 30.0) / PER_MTOK;
         assert!(close(price.usage_usd(&usage), expected));
     }
 
     #[test]
     fn usage_without_a_breakdown_is_billed_at_the_image_rate() {
-        let price = gpt_image_price("gpt-image-1-mini").unwrap();
+        let price = gpt_image_price("gpt-image-2.6-flare").unwrap();
         let usage = ImageUsage {
             input_tokens: 1000,
-            output_tokens: 272,
-            total_tokens: 1272,
+            output_tokens: 824,
+            total_tokens: 1824,
             input_tokens_details: None,
             output_tokens_details: Some(TokenDetails {
-                image_tokens: 200,
-                text_tokens: 72,
+                image_tokens: 800,
+                text_tokens: 24,
             }),
         };
-        // Mini publishes no text output rate, so text output bills as image
-        let expected = (1000.0 * 2.5 + 272.0 * 8.0) / PER_MTOK;
+        // No model publishes a text output rate, so text output bills as image
+        let expected = (1000.0 * 8.0 + 824.0 * 30.0) / PER_MTOK;
         assert!(close(price.usage_usd(&usage), expected));
     }
 }

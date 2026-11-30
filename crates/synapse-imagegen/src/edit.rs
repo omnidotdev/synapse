@@ -34,7 +34,7 @@ pub struct FormPart {
 /// A validated image edit request
 #[derive(Debug, Clone)]
 pub struct ImageEditRequest {
-    /// Model identifier as sent (e.g. `openai/gpt-image-1.5`)
+    /// Model identifier as sent (e.g. `openai/gpt-image-2.6-sunburst`)
     pub model: String,
     /// Edit instructions
     pub prompt: String,
@@ -184,7 +184,7 @@ mod tests {
 
     fn base() -> Vec<FormPart> {
         vec![
-            field("model", "openai/gpt-image-1.5"),
+            field("model", "openai/gpt-image-2.6-sunburst"),
             field("prompt", "a sticker"),
             image("image[]"),
         ]
@@ -206,7 +206,7 @@ mod tests {
 
         let request = ImageEditRequest::from_parts(parts).unwrap();
 
-        assert_eq!(request.model, "openai/gpt-image-1.5");
+        assert_eq!(request.model, "openai/gpt-image-2.6-sunburst");
         assert_eq!(request.prompt, "a sticker");
         assert_eq!(request.image_count, 3);
         assert!(request.has_mask);

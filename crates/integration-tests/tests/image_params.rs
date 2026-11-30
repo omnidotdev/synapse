@@ -35,20 +35,20 @@ fn upstream(mock: &MockLlm) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn gpt_image_1_mini_is_sent_no_response_format_and_returns_base64() {
+async fn a_gpt_image_model_is_sent_no_response_format_and_returns_base64() {
     let mock = MockLlm::start().await.unwrap();
     let server = server(&mock).await;
 
     let (status, body) = generate(
         &server,
-        serde_json::json!({ "model": "mock/gpt-image-1-mini", "prompt": "a fox", "quality": "low", "size": "1024x1024" }),
+        serde_json::json!({ "model": "mock/gpt-image-2.6-flare", "prompt": "a fox", "quality": "low", "size": "1024x1024" }),
     )
     .await;
 
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         upstream(&mock),
-        serde_json::json!({ "model": "gpt-image-1-mini", "prompt": "a fox", "n": 1, "quality": "low", "size": "1024x1024" })
+        serde_json::json!({ "model": "gpt-image-2.6-flare", "prompt": "a fox", "n": 1, "quality": "low", "size": "1024x1024" })
     );
     assert_eq!(body["data"][0]["b64_json"], MOCK_IMAGE_B64);
 }
@@ -85,8 +85,8 @@ async fn an_unsupported_value_is_a_clear_400_before_the_provider_is_called() {
     let server = server(&mock).await;
 
     for body in [
-        serde_json::json!({ "model": "mock/gpt-image-1-mini", "prompt": "a fox", "size": "256x256" }),
-        serde_json::json!({ "model": "mock/gpt-image-1-mini", "prompt": "a fox", "style": "vivid" }),
+        serde_json::json!({ "model": "mock/gpt-image-2.6-flare", "prompt": "a fox", "size": "256x256" }),
+        serde_json::json!({ "model": "mock/gpt-image-2.6-flare", "prompt": "a fox", "style": "vivid" }),
         serde_json::json!({ "model": "mock/gpt-image-2.6-flare", "prompt": "a fox", "quality": "xhigh" }),
     ] {
         let (status, error) = generate(&server, body.clone()).await;
@@ -104,7 +104,7 @@ async fn gpt_image_generation_forwards_its_own_optional_parameters() {
     let (status, body) = generate(
         &server,
         serde_json::json!({
-            "model": "mock/gpt-image-1-mini", "prompt": "a fox", "n": 2, "user": "u1",
+            "model": "mock/gpt-image-2.6-flare", "prompt": "a fox", "n": 2, "user": "u1",
             "background": "transparent", "moderation": "low", "output_format": "webp",
             "output_compression": 70, "partial_images": 2, "stream": false
         }),
@@ -116,7 +116,7 @@ async fn gpt_image_generation_forwards_its_own_optional_parameters() {
     assert_eq!(
         upstream(&mock),
         serde_json::json!({
-            "model": "gpt-image-1-mini", "prompt": "a fox", "n": 2, "user": "u1",
+            "model": "gpt-image-2.6-flare", "prompt": "a fox", "n": 2, "user": "u1",
             "background": "transparent", "moderation": "low", "output_format": "webp",
             "output_compression": 70
         })
