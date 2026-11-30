@@ -29,6 +29,8 @@ struct MockLlmState {
     imagegen_count: AtomicU32,
     /// Image edit requests received, in order
     image_edits: Mutex<Vec<CapturedEdit>>,
+    /// Image generation request bodies received, in order
+    image_generations: Mutex<Vec<serde_json::Value>>,
     /// Number of requests to fail before succeeding (0 = never fail)
     fail_count: AtomicU32,
     /// Custom response content (if set)
@@ -58,6 +60,7 @@ impl MockLlm {
             embedding_count: AtomicU32::new(0),
             imagegen_count: AtomicU32::new(0),
             image_edits: Mutex::new(Vec::new()),
+            image_generations: Mutex::new(Vec::new()),
             fail_count: AtomicU32::new(fail_count),
             response_content,
         });
@@ -111,6 +114,11 @@ impl MockLlm {
     /// Number of image generation requests received
     pub fn imagegen_count(&self) -> u32 {
         self.state.imagegen_count.load(Ordering::Relaxed)
+    }
+
+    /// Image generation request bodies received, in order
+    pub fn image_generations(&self) -> Vec<serde_json::Value> {
+        self.state.image_generations.lock().unwrap().clone()
     }
 
     /// Image edit requests received, in order
@@ -285,28 +293,6 @@ struct EmbeddingData {
 struct EmbeddingUsage {
     prompt_tokens: u32,
     total_tokens: u32,
-}
-
-// -- Image generation types --
-
-#[derive(Debug, Deserialize)]
-struct ImageGenRequest {
-    #[allow(dead_code)]
-    prompt: String,
-    #[allow(dead_code)]
-    model: String,
-}
-
-#[derive(Debug, Serialize)]
-struct ImageGenResponse {
-    created: u64,
-    data: Vec<ImageData>,
-}
-
-#[derive(Debug, Serialize)]
-struct ImageData {
-    url: String,
-    revised_prompt: String,
 }
 
 // -- Image edit types --
@@ -615,22 +601,72 @@ async fn handle_embeddings(
     Json(response)
 }
 
+/// Base64 image the mock returns for GPT Image models
+pub const MOCK_IMAGE_B64: &str = "iVBORw0KGgo=";
+
+/// Parameters each model family accepts, as `OpenAI` documents them; the
+/// mock refuses any other with a 400, like the real API
+fn accepted_image_params(model: &str) -> &'static [&'static str] {
+    const COMMON: [&str; 4] = ["prompt", "model", "n", "user"];
+    match model {
+        m if m.starts_with("gpt-image-") => &[
+            "prompt",
+            "model",
+            "n",
+            "user",
+            "size",
+            "quality",
+            "background",
+            "output_format",
+            "output_compression",
+            "moderation",
+        ],
+        "dall-e-3" => &[
+            "prompt",
+            "model",
+            "n",
+            "user",
+            "size",
+            "quality",
+            "response_format",
+            "style",
+        ],
+        "dall-e-2" => &["prompt", "model", "n", "user", "size", "response_format"],
+        _ => &COMMON,
+    }
+}
+
 async fn handle_imagegen(
     State(state): State<Arc<MockLlmState>>,
-    Json(_req): Json<ImageGenRequest>,
-) -> impl IntoResponse {
+    Json(req): Json<serde_json::Value>,
+) -> axum::response::Response {
     state.request_count.fetch_add(1, Ordering::Relaxed);
     state.imagegen_count.fetch_add(1, Ordering::Relaxed);
+    state.image_generations.lock().unwrap().push(req.clone());
 
-    let response = ImageGenResponse {
-        created: 1_700_000_000,
-        data: vec![ImageData {
-            url: "https://example.com/mock-image.png".to_owned(),
-            revised_prompt: "A mock image for testing".to_owned(),
-        }],
+    let model = req["model"].as_str().unwrap_or_default().to_owned();
+    let accepted = accepted_image_params(&model);
+    if let Some(unknown) = req
+        .as_object()
+        .and_then(|fields| fields.keys().find(|key| !accepted.contains(&key.as_str())))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": { "message": format!("Unknown parameter: '{unknown}'.") } })),
+        )
+            .into_response();
+    }
+
+    // GPT Image models always return base64
+    let data = if model.starts_with("gpt-image-") {
+        serde_json::json!([{ "b64_json": MOCK_IMAGE_B64 }])
+    } else {
+        serde_json::json!([{
+            "url": "https://example.com/mock-image.png",
+            "revised_prompt": "A mock image for testing"
+        }])
     };
-
-    Json(response)
+    Json(serde_json::json!({ "created": 1_700_000_000, "data": data })).into_response()
 }
 
 /// Bytes the mock returns for every speech synthesis

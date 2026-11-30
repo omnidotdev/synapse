@@ -7,6 +7,7 @@
 
 mod edit;
 mod error;
+mod params;
 #[cfg(feature = "billing")]
 mod pricing;
 mod provider;
@@ -21,7 +22,7 @@ use axum::{
     extract::{DefaultBodyLimit, Multipart, State, multipart::MultipartRejection},
     routing::post,
 };
-use synapse_core::{ChargeLedger, RequestContext};
+use synapse_core::{ChargeLedger, CostRecord, RequestContext};
 
 pub use edit::{FormPart, ImageEditRequest};
 pub use error::{ImageGenError, Result};
@@ -65,11 +66,12 @@ async fn generate(
     tracing::debug!("Image generation handler called for model: {}", request.model);
 
     let charges = ChargeLedger::install(&mut context.parts.extensions);
+    let cost = CostRecord::install(&mut context.parts.extensions);
     let response = server.generate(&request, &context).await?;
 
     tracing::debug!("Image generation complete");
 
-    Ok(with_charges(&response, &charges))
+    Ok(with_charges(&response, &charges, &cost))
 }
 
 /// Handle image edit requests (multipart form with reference images)
@@ -88,17 +90,18 @@ async fn edit(
     );
 
     let charges = ChargeLedger::install(&mut context.parts.extensions);
+    let cost = CostRecord::install(&mut context.parts.extensions);
     let response = server.edit(&request, &context).await?;
 
     tracing::debug!("Image edit complete");
 
-    Ok(with_charges(&response, &charges))
+    Ok(with_charges(&response, &charges, &cost))
 }
 
-/// An image response naming its wallet charges, in the charge id header and
-/// a top-level `charge_ids` array, so a product can reverse the charge of an
-/// image it could not use
-fn with_charges(response: &ImageResponse, charges: &ChargeLedger) -> Response {
+/// An image response naming its cost (the cost headers) and its wallet
+/// charges (the charge id header and a top-level `charge_ids` array), so a
+/// product can reverse the charge of an image it could not use
+fn with_charges(response: &ImageResponse, charges: &ChargeLedger, cost: &CostRecord) -> Response {
     let mut response = serde_json::to_value(response).map_or_else(
         |_| Json(response).into_response(),
         |mut body| {
@@ -107,6 +110,7 @@ fn with_charges(response: &ImageResponse, charges: &ChargeLedger) -> Response {
         },
     );
     charges.write_header(response.headers_mut());
+    cost.write_headers(response.headers_mut());
     response
 }
 

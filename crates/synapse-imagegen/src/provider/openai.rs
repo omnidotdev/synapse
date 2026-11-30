@@ -4,7 +4,7 @@ use reqwest::{
     multipart::{Form, Part},
 };
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use synapse_core::RequestContext;
 
 use super::ImageGenProvider;
@@ -45,19 +45,6 @@ impl OpenAiImageGenProvider {
     fn strip_model_prefix(model: &str) -> &str {
         model.split_once('/').map_or(model, |(_, model_name)| model_name)
     }
-}
-
-/// Wire format for the `OpenAI` image generation API request
-#[derive(Serialize)]
-struct OpenAiImageRequest {
-    prompt: String,
-    model: String,
-    n: u32,
-    size: String,
-    quality: String,
-    response_format: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    user: Option<String>,
 }
 
 /// Wire format for the `OpenAI` image generation API response
@@ -144,7 +131,14 @@ impl OpenAiImageGenProvider {
         let model = Self::strip_model_prefix(&request.model).to_owned();
         let mut form = Form::new();
 
-        for part in &request.parts {
+        // A GPT Image model refuses `response_format` and always returns
+        // base64, so the field is not forwarded (a URL is shaped afterward)
+        let base64_only = crate::params::Family::of(&model) == crate::params::Family::GptImage;
+        for part in request
+            .parts
+            .iter()
+            .filter(|part| !(base64_only && part.name == "response_format"))
+        {
             let mut wire_part = if part.name == "model" {
                 Part::text(model.clone())
             } else {
@@ -176,14 +170,11 @@ impl ImageGenProvider for OpenAiImageGenProvider {
         let url = format!("{}/images/generations", self.base_url.trim_end_matches('/'));
         let model = Self::strip_model_prefix(&request.model).to_string();
 
-        let wire_request = OpenAiImageRequest {
-            prompt: request.prompt.clone(),
+        // The request arrives translated for its model (see `params`), so
+        // it is sent as is, with the bare model id
+        let wire_request = ImageRequest {
             model,
-            n: request.n,
-            size: request.size.clone(),
-            quality: request.quality.clone(),
-            response_format: request.response_format.clone(),
-            user: request.user.clone(),
+            ..request.clone()
         };
 
         tracing::debug!(

@@ -89,6 +89,11 @@ impl Server {
         let mut context = context.clone();
         resolve_byok_key(&mut context, provider.key_provider())?;
 
+        // Translated for the model (or refused with a 400) before it is
+        // priced or sent, so it is never refused upstream after a hold
+        let prepared = crate::params::prepare(request)?;
+        let request = &prepared.request;
+
         // A managed generation is priced, or refused, before the provider is
         // called
         #[cfg(feature = "billing")]
@@ -136,7 +141,7 @@ impl Server {
             self.report_usage(&context, &billed);
         }
 
-        Ok(response)
+        Ok(crate::params::shape_response(response, prepared.url_from_b64))
     }
 
     /// Edit or compose images from reference images
@@ -200,7 +205,11 @@ impl Server {
             self.report_usage(&context, &billed);
         }
 
-        Ok(response)
+        // A GPT Image edit always returns base64: a requested URL is the
+        // image as a `data:` URL
+        let base64_only = crate::params::Family::of(bare_model(&request.model)) == crate::params::Family::GptImage;
+        let url_from_b64 = (base64_only && request.response_format.as_deref() == Some("url")).then_some("image/png");
+        Ok(crate::params::shape_response(response, url_from_b64))
     }
 
     /// Price and upstream cost estimate of a managed edit (`None` when the
@@ -268,8 +277,8 @@ impl Server {
         let model = bare_model(&request.model);
         if let Some(price) = gpt_image_price(model) {
             let estimate = price.estimate_usd(&EstimateInput {
-                quality: Some(&request.quality),
-                size: Some(&request.size),
+                quality: request.quality.as_deref(),
+                size: request.size.as_deref(),
                 n: request.n,
                 input_images: 0,
                 high_fidelity: false,
@@ -278,10 +287,12 @@ impl Server {
             return Ok(Some((GenerationPrice::GptImage(price), estimate)));
         }
 
-        let per_image =
-            per_image_price(model, &request.size, &request.quality).ok_or_else(|| ImageGenError::ModelNotPriced {
-                model: format!("{provider_name}/{model}"),
-            })?;
+        // Unset size and quality are priced at the provider's defaults
+        let size = request.size.as_deref().unwrap_or("1024x1024");
+        let quality = request.quality.as_deref().unwrap_or("standard");
+        let per_image = per_image_price(model, size, quality).ok_or_else(|| ImageGenError::ModelNotPriced {
+            model: format!("{provider_name}/{model}"),
+        })?;
         Ok(Some((GenerationPrice::PerImage, per_image * f64::from(request.n))))
     }
 
@@ -375,6 +386,14 @@ impl Server {
         held: Option<synapse_billing::Reservation>,
         billed: &Billed<'_>,
     ) {
+        // Reported in the response's cost headers, exactly as it is debited
+        if context.billing_identity.is_some() {
+            synapse_core::record_cost(
+                &context.parts.extensions,
+                synapse_billing::round_up_to_ledger_precision(self.charge(context, billed.vendor, billed.base_cost)),
+                billed.base_cost,
+            );
+        }
         if let Some(reservation) = held {
             let actual_cost = self.charge(context, billed.vendor, billed.base_cost);
             // Named on the request's charge ledger, so the response reports
