@@ -16,6 +16,7 @@
 //! `url` instead, so the response still has the shape it asked for. A model
 //! this module does not know is passed through unchanged
 
+use crate::edit::ImageEditRequest;
 use crate::error::{ImageGenError, Result};
 use crate::types::{ImageRequest, ImageResponse};
 
@@ -125,59 +126,90 @@ pub fn prepare(request: &ImageRequest) -> Result<Prepared> {
 
 /// GPT Image parameters, answering the media type of a requested URL
 fn gpt_image(request: &ImageRequest, wire: &mut ImageRequest, model: &str) -> Result<Option<&'static str>> {
-    const SIZES: [&str; 4] = ["auto", "1024x1024", "1536x1024", "1024x1536"];
-    const QUALITIES: [&str; 4] = ["auto", "low", "medium", "high"];
-    const BACKGROUNDS: [&str; 3] = ["auto", "transparent", "opaque"];
-    const FORMATS: [&str; 3] = ["png", "jpeg", "webp"];
-    const MODERATIONS: [&str; 2] = ["auto", "low"];
-
-    let mut url_from_b64 = None;
-
     check_n(request.n, MAX_N, model)?;
-    wire.size = match request.size.as_deref() {
-        None => None,
-        // The DALL-E 3 landscape and portrait sizes, at the nearest
-        // GPT Image size with the same orientation
-        Some("1792x1024") => Some("1536x1024".to_owned()),
-        Some("1024x1792") => Some("1024x1536".to_owned()),
-        Some(size) if SIZES.contains(&size) => Some(size.to_owned()),
-        Some(size) => return Err(refuse("size", size, model, &SIZES)),
-    };
-    wire.quality = match request.quality.as_deref() {
-        None => None,
-        Some("standard") => Some("medium".to_owned()),
-        Some("hd") => Some("high".to_owned()),
-        Some(quality) if QUALITIES.contains(&quality) => Some(quality.to_owned()),
-        Some(quality) => return Err(refuse("quality", quality, model, &QUALITIES)),
-    };
+    wire.size = gpt_image_size(request.size.as_deref(), model)?;
+    wire.quality = gpt_image_quality(request.quality.as_deref(), model)?;
     // Always base64 upstream, and the parameter itself is refused
     wire.response_format = None;
-    match request.response_format.as_deref() {
-        None | Some("b64_json") => {}
-        Some("url") => {
-            url_from_b64 = Some(match request.output_format.as_deref() {
-                Some("jpeg") => "image/jpeg",
-                Some("webp") => "image/webp",
-                _ => "image/png",
-            });
-        }
-        Some(format) => return Err(refuse("response_format", format, model, &["url", "b64_json"])),
-    }
+    let url_from_b64 = gpt_image_url_type(
+        request.response_format.as_deref(),
+        request.output_format.as_deref(),
+        model,
+    )?;
     reject_field("style", request.style.as_ref(), model)?;
-    check_choice("background", request.background.as_deref(), model, &BACKGROUNDS)?;
-    check_choice("output_format", request.output_format.as_deref(), model, &FORMATS)?;
-    check_choice("moderation", request.moderation.as_deref(), model, &MODERATIONS)?;
-    if let Some(compression) = request.output_compression {
+    check_choice("moderation", request.moderation.as_deref(), model, &["auto", "low"])?;
+    gpt_image_output(
+        request.background.as_deref(),
+        request.output_format.as_deref(),
+        request.output_compression.map(u32::from),
+        model,
+    )?;
+    Ok(url_from_b64)
+}
+
+/// A GPT Image size: the DALL-E 3 landscape and portrait sizes map to the
+/// nearest GPT Image size with the same orientation
+fn gpt_image_size(size: Option<&str>, model: &str) -> Result<Option<String>> {
+    const SIZES: [&str; 4] = ["auto", "1024x1024", "1536x1024", "1024x1536"];
+    match size {
+        None => Ok(None),
+        Some("1792x1024") => Ok(Some("1536x1024".to_owned())),
+        Some("1024x1792") => Ok(Some("1024x1536".to_owned())),
+        Some(size) if SIZES.contains(&size) => Ok(Some(size.to_owned())),
+        Some(size) => Err(refuse("size", size, model, &SIZES)),
+    }
+}
+
+/// A GPT Image quality: DALL-E `standard` is `medium` and `hd` is `high`
+fn gpt_image_quality(quality: Option<&str>, model: &str) -> Result<Option<String>> {
+    const QUALITIES: [&str; 4] = ["auto", "low", "medium", "high"];
+    match quality {
+        None => Ok(None),
+        Some("standard") => Ok(Some("medium".to_owned())),
+        Some("hd") => Ok(Some("high".to_owned())),
+        Some(quality) if QUALITIES.contains(&quality) => Ok(Some(quality.to_owned())),
+        Some(quality) => Err(refuse("quality", quality, model, &QUALITIES)),
+    }
+}
+
+/// The media type of a URL requested from a GPT Image model, which only
+/// returns base64 (`None` when base64 was asked for)
+fn gpt_image_url_type(
+    response_format: Option<&str>,
+    output_format: Option<&str>,
+    model: &str,
+) -> Result<Option<&'static str>> {
+    match response_format {
+        None | Some("b64_json") => Ok(None),
+        Some("url") => Ok(Some(match output_format {
+            Some("jpeg") => "image/jpeg",
+            Some("webp") => "image/webp",
+            _ => "image/png",
+        })),
+        Some(format) => Err(refuse("response_format", format, model, &["url", "b64_json"])),
+    }
+}
+
+/// Check the GPT Image output options
+fn gpt_image_output(
+    background: Option<&str>,
+    output_format: Option<&str>,
+    output_compression: Option<u32>,
+    model: &str,
+) -> Result<()> {
+    check_choice("background", background, model, &["auto", "transparent", "opaque"])?;
+    check_choice("output_format", output_format, model, &["png", "jpeg", "webp"])?;
+    if let Some(compression) = output_compression {
         if compression > 100 {
             return Err(invalid("'output_compression' must be from 0 to 100".to_owned()));
         }
-        if !matches!(request.output_format.as_deref(), Some("jpeg" | "webp")) {
+        if !matches!(output_format, Some("jpeg" | "webp")) {
             return Err(invalid(
                 "'output_compression' applies only to the jpeg and webp output formats".to_owned(),
             ));
         }
     }
-    Ok(url_from_b64)
+    Ok(())
 }
 
 /// DALL-E 3 parameters
@@ -267,6 +299,113 @@ pub fn shape_response(mut response: ImageResponse, url_from_b64: Option<&str>) -
         }
     }
     response
+}
+
+/// A text field of an edit form
+fn form_text(request: &ImageEditRequest, name: &str) -> Option<String> {
+    request
+        .parts
+        .iter()
+        .find(|part| part.name == name && part.file_name.is_none())
+        .and_then(|part| std::str::from_utf8(&part.data).ok())
+        .map(|value| value.trim().to_owned())
+}
+
+/// Set a text field of an edit form in place (keeping its position), or
+/// drop it for `None`
+fn set_form_text(request: &mut ImageEditRequest, name: &str, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            for part in request.parts.iter_mut().filter(|part| part.name == name) {
+                part.data = axum::body::Bytes::from(value.to_owned());
+            }
+        }
+        None => request.parts.retain(|part| part.name != name),
+    }
+}
+
+/// Translate an image edit form to what its model accepts, exactly as a
+/// generation is (see [`prepare`]), rewriting its text fields in place and
+/// keeping the rest of the form byte for byte. Answers the media type of a
+/// URL requested from a base64-only model
+///
+/// # Errors
+///
+/// Returns `InvalidRequest` for a model that cannot edit images, or a value
+/// the model does not accept and that has no equivalent it does
+pub fn prepare_edit(request: &mut ImageEditRequest) -> Result<Option<&'static str>> {
+    let model = bare(&request.model).to_owned();
+    let model = model.as_str();
+    let text = |name: &str| form_text(request, name);
+    let (size, quality, response_format) = (text("size"), text("quality"), text("response_format"));
+    let (style, background, output_format) = (text("style"), text("background"), text("output_format"));
+    let (output_compression, moderation, input_fidelity) =
+        (text("output_compression"), text("moderation"), text("input_fidelity"));
+
+    let mut url_from_b64 = None;
+    let (size, quality, response_format) = match Family::of(model) {
+        Family::GptImage => {
+            let size = gpt_image_size(size.as_deref(), model)?;
+            let quality = gpt_image_quality(quality.as_deref(), model)?;
+            // Always base64 upstream, and the field itself is refused
+            url_from_b64 = gpt_image_url_type(response_format.as_deref(), output_format.as_deref(), model)?;
+            reject_field("style", style.as_ref(), model)?;
+            reject_field("moderation", moderation.as_ref(), model)?;
+            let compression = output_compression
+                .as_deref()
+                .map(|c| {
+                    c.parse::<u32>()
+                        .map_err(|_| invalid("'output_compression' must be from 0 to 100".to_owned()))
+                })
+                .transpose()?;
+            gpt_image_output(background.as_deref(), output_format.as_deref(), compression, model)?;
+            (size, quality, None)
+        }
+        Family::DallE2 => {
+            const SIZES: [&str; 3] = ["256x256", "512x512", "1024x1024"];
+
+            if request.image_count != 1 {
+                return Err(invalid(format!("{model} edits exactly one image")));
+            }
+            let size = match size.as_deref() {
+                None | Some("auto") => None,
+                Some(size) if SIZES.contains(&size) => Some(size.to_owned()),
+                Some(size) => return Err(refuse("size", size, model, &SIZES)),
+            };
+            // DALL-E 2 has one quality, so a quality choice is not sent
+            match quality.as_deref() {
+                None | Some("auto" | "standard") => {}
+                Some(quality) => return Err(refuse("quality", quality, model, &["standard"])),
+            }
+            check_choice(
+                "response_format",
+                response_format.as_deref(),
+                model,
+                &["url", "b64_json"],
+            )?;
+            for (field, value) in [
+                ("style", &style),
+                ("background", &background),
+                ("output_format", &output_format),
+                ("output_compression", &output_compression),
+                ("moderation", &moderation),
+                ("input_fidelity", &input_fidelity),
+            ] {
+                reject_field(field, value.as_ref(), model)?;
+            }
+            (size, None, response_format)
+        }
+        Family::DallE3 => return Err(invalid(format!("{model} does not support image edits"))),
+        Family::Other => return Ok(None),
+    };
+
+    set_form_text(request, "size", size.as_deref());
+    set_form_text(request, "quality", quality.as_deref());
+    set_form_text(request, "response_format", response_format.as_deref());
+    request.size = size;
+    request.quality = quality;
+    request.response_format = response_format;
+    Ok(url_from_b64)
 }
 
 #[cfg(test)]
@@ -392,5 +531,122 @@ mod tests {
 
         let untouched = shape_response(response, None);
         assert_eq!(untouched.data[0].b64_json.as_deref(), Some("AAAA"));
+    }
+
+    fn edit(fields: &[(&str, &str)], images: usize) -> ImageEditRequest {
+        let mut parts: Vec<crate::edit::FormPart> = fields
+            .iter()
+            .map(|(name, value)| crate::edit::FormPart {
+                name: (*name).to_owned(),
+                file_name: None,
+                content_type: None,
+                data: axum::body::Bytes::from((*value).to_owned()),
+            })
+            .collect();
+        parts.extend((0..images).map(|_| crate::edit::FormPart {
+            name: "image[]".to_owned(),
+            file_name: Some("ref.png".to_owned()),
+            content_type: Some("image/png".to_owned()),
+            data: axum::body::Bytes::from_static(b"png"),
+        }));
+        ImageEditRequest::from_parts(parts).unwrap()
+    }
+
+    fn texts(request: &ImageEditRequest) -> Vec<(String, String)> {
+        request
+            .parts
+            .iter()
+            .filter(|part| part.file_name.is_none())
+            .map(|part| (part.name.clone(), String::from_utf8(part.data.to_vec()).unwrap()))
+            .collect()
+    }
+
+    fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
+        values.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect()
+    }
+
+    #[test]
+    fn a_gpt_image_edit_maps_values_in_place_and_drops_response_format() {
+        let mut request = edit(
+            &[
+                ("model", "openai/gpt-image-1-mini"),
+                ("prompt", "p"),
+                ("quality", "hd"),
+                ("size", "1792x1024"),
+                ("response_format", "url"),
+                ("background", "opaque"),
+            ],
+            2,
+        );
+
+        let url = prepare_edit(&mut request).unwrap();
+
+        assert_eq!(url, Some("image/png"));
+        assert_eq!(
+            texts(&request),
+            pairs(&[
+                ("model", "openai/gpt-image-1-mini"),
+                ("prompt", "p"),
+                ("quality", "high"),
+                ("size", "1536x1024"),
+                ("background", "opaque"),
+            ])
+        );
+        assert_eq!(
+            (request.quality.as_deref(), request.size.as_deref()),
+            (Some("high"), Some("1536x1024"))
+        );
+        assert_eq!(request.parts.iter().filter(|p| p.file_name.is_some()).count(), 2);
+    }
+
+    #[test]
+    fn a_gpt_image_edit_refuses_values_with_no_equivalent() {
+        for fields in [
+            [("size", "256x256")],
+            [("quality", "ultra")],
+            [("style", "vivid")],
+            [("moderation", "low")],
+            [("output_compression", "50")],
+        ] {
+            let mut all = vec![("model", "gpt-image-1"), ("prompt", "p")];
+            all.extend(fields);
+            assert!(
+                matches!(prepare_edit(&mut edit(&all, 1)), Err(ImageGenError::InvalidRequest(_))),
+                "{fields:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dall_e_2_edit_sends_no_quality_and_takes_one_image() {
+        let mut request = edit(
+            &[
+                ("model", "dall-e-2"),
+                ("prompt", "p"),
+                ("quality", "standard"),
+                ("size", "256x256"),
+            ],
+            1,
+        );
+        assert_eq!(prepare_edit(&mut request).unwrap(), None);
+        assert_eq!(
+            texts(&request),
+            pairs(&[("model", "dall-e-2"), ("prompt", "p"), ("size", "256x256")])
+        );
+
+        let mut two = edit(&[("model", "dall-e-2"), ("prompt", "p")], 2);
+        assert!(prepare_edit(&mut two).is_err());
+        let mut fidelity = edit(&[("model", "dall-e-2"), ("prompt", "p"), ("input_fidelity", "high")], 1);
+        assert!(prepare_edit(&mut fidelity).is_err());
+    }
+
+    #[test]
+    fn dall_e_3_cannot_edit_and_an_unknown_model_is_passed_through() {
+        assert!(prepare_edit(&mut edit(&[("model", "dall-e-3"), ("prompt", "p")], 1)).is_err());
+
+        let fields = [("model", "other/m"), ("prompt", "p"), ("size", "9x9"), ("quality", "q")];
+        let mut request = edit(&fields, 1);
+        assert_eq!(prepare_edit(&mut request).unwrap(), None);
+        assert_eq!(texts(&request), pairs(&fields));
     }
 }

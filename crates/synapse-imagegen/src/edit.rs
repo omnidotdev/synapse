@@ -11,9 +11,6 @@ pub const MAX_IMAGES: usize = 16;
 /// Most images one edit produces
 const MAX_N: u32 = 10;
 
-/// Accepted `quality` values
-const QUALITIES: [&str; 4] = ["low", "medium", "high", "auto"];
-
 /// Accepted `response_format` values
 const RESPONSE_FORMATS: [&str; 2] = ["url", "b64_json"];
 
@@ -90,7 +87,8 @@ impl ImageEditRequest {
     ///
     /// Returns `InvalidRequest` when a required field is missing, the image
     /// count is outside 1 to 16, a choice field has an unsupported value, or
-    /// streaming is requested
+    /// streaming is requested. Per-model values (size, quality) are checked
+    /// and translated by `params::prepare_edit`
     pub fn from_parts(parts: Vec<FormPart>) -> Result<Self> {
         let mut model = None;
         let mut prompt = None;
@@ -144,7 +142,6 @@ impl ImageEditRequest {
                 "'image[]' must carry 1 to {MAX_IMAGES} images, got {image_count}"
             )));
         }
-        check_choice("quality", quality.as_deref(), &QUALITIES)?;
         check_choice("input_fidelity", input_fidelity.as_deref(), &INPUT_FIDELITIES)?;
         check_choice("response_format", response_format.as_deref(), &RESPONSE_FORMATS)?;
 
@@ -253,7 +250,6 @@ mod tests {
     #[test]
     fn rejects_unsupported_choices_and_streaming() {
         for (name, value) in [
-            ("quality", "hd"),
             ("input_fidelity", "medium"),
             ("n", "0"),
             ("n", "11"),

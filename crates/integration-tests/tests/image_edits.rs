@@ -380,3 +380,112 @@ async fn byok_edit_without_a_provider_key_is_refused_not_served_on_the_gateway_k
     assert_eq!(resp.status(), 400);
     assert!(mock.image_edits().is_empty());
 }
+
+/// The text fields of the one edit the provider received
+fn upstream_text(mock: &MockLlm) -> Vec<(String, String)> {
+    let edits = mock.image_edits();
+    assert_eq!(edits.len(), 1, "one upstream edit");
+    edits[0]
+        .parts
+        .iter()
+        .filter(|part| part.file_name.is_none())
+        .map(|part| (part.name.clone(), String::from_utf8(part.data.clone()).unwrap()))
+        .collect()
+}
+
+fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
+    values.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect()
+}
+
+async fn unbilled_server(mock: &MockLlm) -> TestServer {
+    let config = ConfigBuilder::new()
+        .with_imagegen_provider("mock", &mock.base_url())
+        .build();
+    TestServer::start(config).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_gpt_image_edit_is_translated_like_a_generation() {
+    let mock = MockLlm::start().await.unwrap();
+    let server = unbilled_server(&mock).await;
+
+    let form = Form::new()
+        .text("model", "mock/gpt-image-1-mini")
+        .text("prompt", "make it blue")
+        .part("image[]", image(b"ref-one", "og.png"))
+        .text("quality", "hd")
+        .text("size", "1024x1792")
+        .text("response_format", "url");
+    let resp = send_edit(&server, form).await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        upstream_text(&mock),
+        pairs(&[
+            ("model", "gpt-image-1-mini"),
+            ("prompt", "make it blue"),
+            ("quality", "high"),
+            ("size", "1024x1536"),
+        ])
+    );
+    let json: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(json["data"][0]["url"], "data:image/png;base64,bW9jay1pbWFnZQ==");
+}
+
+#[tokio::test]
+async fn a_dall_e_2_edit_is_sent_no_quality() {
+    let mock = MockLlm::start().await.unwrap();
+    let server = unbilled_server(&mock).await;
+
+    let form = Form::new()
+        .text("model", "mock/dall-e-2")
+        .text("prompt", "make it blue")
+        .part("image", image(b"square", "sq.png"))
+        .text("quality", "standard")
+        .text("size", "256x256")
+        .text("response_format", "b64_json");
+    let resp = send_edit(&server, form).await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        upstream_text(&mock),
+        pairs(&[
+            ("model", "dall-e-2"),
+            ("prompt", "make it blue"),
+            ("size", "256x256"),
+            ("response_format", "b64_json"),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn an_unsupported_edit_value_is_a_400_before_any_hold_or_provider_call() {
+    let mock = MockLlm::start().await.unwrap();
+    let api = mock_api(creator_key("managed", serde_json::json!([]))).await;
+    let aether = mock_aether().await;
+    Mock::given(path_regex(r"^/credits/.+/holds"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .named("no hold for a refused edit")
+        .mount(&aether)
+        .await;
+    let server = billed_server(&mock, &api, &aether).await;
+
+    for (model, field, value) in [
+        ("mock/gpt-image-1-mini", "size", "256x256"),
+        ("mock/gpt-image-1-mini", "style", "vivid"),
+        ("mock/gpt-image-1", "quality", "ultra"),
+        ("mock/dall-e-3", "size", "1024x1024"),
+    ] {
+        let form = Form::new()
+            .text("model", model.to_owned())
+            .text("prompt", "p")
+            .part("image[]", image(b"ref", "r.png"))
+            .text(field.to_owned(), value.to_owned());
+        let resp = send_edit(&server, form).await;
+        assert_eq!(resp.status(), 400, "{model} {field}={value}");
+        let json: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(json["error"]["type"], "invalid_request_error");
+    }
+    assert!(mock.image_edits().is_empty(), "never sent upstream");
+}
