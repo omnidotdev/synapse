@@ -9,6 +9,7 @@ publish = false
 anyhow.workspace = true
 axum = { workspace = true, features = ["multipart"] }
 bytes = "1"
+futures.workspace = true
 indexmap.workspace = true
 reqwest = { workspace = true, features = ["json", "multipart", "stream"] }
 secrecy.workspace = true

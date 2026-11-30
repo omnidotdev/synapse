@@ -8,7 +8,7 @@ use synapse_config::{
     CircuitBreakerConfig, Config, CorsConfig, CsrfConfig, EmbeddingsConfig, EmbeddingsProviderConfig,
     EmbeddingsProviderType, EquivalenceGroup, FailoverConfig, HealthConfig, ImageGenConfig, ImageGenProviderConfig,
     ImageGenProviderType, LlmConfig, LlmProviderConfig, LlmProviderType, McpConfig, ModelConfig, RateLimitConfig,
-    ServerConfig, SttConfig, TtsConfig,
+    ServerConfig, SttConfig, TtsConfig, TtsProviderConfig, TtsProviderType,
 };
 
 /// Builder for constructing test configurations
@@ -81,6 +81,19 @@ impl ConfigBuilder {
             name.to_owned(),
             ImageGenProviderConfig {
                 provider_type: ImageGenProviderType::Openai,
+                api_key: Some(SecretString::from("test-key")),
+                base_url: Some(base_url.to_owned()),
+            },
+        );
+        self
+    }
+
+    /// Add an OpenAI-compatible speech provider pointed at a mock backend
+    pub fn with_tts_provider(mut self, name: &str, base_url: &str) -> Self {
+        self.config.tts.providers.insert(
+            name.to_owned(),
+            TtsProviderConfig {
+                provider_type: TtsProviderType::OpenaiTts,
                 api_key: Some(SecretString::from("test-key")),
                 base_url: Some(base_url.to_owned()),
             },

@@ -2381,6 +2381,7 @@ dependencies = [
  "anyhow",
  "axum",
  "bytes",
+ "futures",
  "indexmap 2.14.0",
  "reqwest 0.13.3",
  "secrecy 0.10.3",

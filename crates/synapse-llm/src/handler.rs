@@ -58,23 +58,24 @@ async fn openai_chat_completions(
     }
 
     let internal_request: CompletionRequest = wire_request.into();
+    let (context, charges) = with_charge_ledger(context);
 
-    if is_stream {
+    let response = if is_stream {
         match state.complete_stream(internal_request, context).await {
-            Ok((actual_model, stream)) => openai_stream_response(stream, actual_model).into_response(),
+            Ok((actual_model, stream)) => openai_stream_response(stream, actual_model, &charges.ids()).into_response(),
             Err(e) => error_to_openai_response(e),
         }
     } else {
-        let (context, charges) = with_charge_ledger(context);
         match state.complete(internal_request, context).await {
             Ok(response) => {
                 let cost = response.usage.as_ref().and_then(|usage| usage.cost);
                 let wire_response: OpenAiResponse = response.into();
-                with_charge_header(with_cost_headers(Json(wire_response).into_response(), cost), &charges)
+                with_cost_headers(json_with_charges(wire_response, &charges), cost)
             }
             Err(e) => error_to_openai_response(e),
         }
-    }
+    };
+    with_charge_header(response, &charges)
 }
 
 /// Handle `GET /v1/models`
@@ -123,10 +124,15 @@ async fn openai_list_models(
 }
 
 /// Build a streaming SSE response in `OpenAI` format
+///
+/// The stream's charge ids are repeated at its end as an SSE comment line
+/// (`: x-synapse-charge-id: <ids>`) just before `data: [DONE]`, which every
+/// SSE client skips
 fn openai_stream_response(
     stream: std::pin::Pin<Box<dyn Stream<Item = Result<StreamEvent, LlmError>> + Send>>,
     model: String,
-) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
+    charge_ids: &[String],
+) -> Sse<impl Stream<Item = Result<Event, axum::Error>> + use<>> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -134,34 +140,73 @@ fn openai_stream_response(
 
     let response_id = format!("chatcmpl-{now}");
 
-    let event_stream = stream.map(move |result| match result {
-        Ok(StreamEvent::Delta(delta)) => {
-            let chunk = convert::openai::delta_to_openai_chunk(&delta, &response_id, &model, now);
-            let data = serde_json::to_string(&chunk).unwrap_or_default();
-            Ok(Event::default().data(data))
-        }
-        Ok(StreamEvent::Usage(usage)) => {
-            let chunk = convert::openai::usage_to_openai_chunk(&usage, &response_id, &model, now);
-            let data = serde_json::to_string(&chunk).unwrap_or_default();
-            Ok(Event::default().data(data))
-        }
-        Ok(StreamEvent::Done) => Ok(Event::default().data("[DONE]")),
-        // Billing-only, consumed before the stream reaches a handler
-        Ok(StreamEvent::PromptTokens(_)) => Ok(Event::default().comment("")),
-        Err(e) => {
-            use synapse_core::HttpError;
+    let marker = ChargeMarker::new(
+        (!charge_ids.is_empty())
+            .then(|| Event::default().comment(format!("{CHARGE_ID_HEADER}: {}", charge_ids.join(", ")))),
+    );
+    let end_marker = marker.clone();
 
-            let error_data = serde_json::json!({
-                "error": {
-                    "message": e.client_message(),
-                    "type": "streaming_error"
+    let event_stream = stream
+        .flat_map(move |result| {
+            let events = match result {
+                Ok(StreamEvent::Delta(delta)) => {
+                    let chunk = convert::openai::delta_to_openai_chunk(&delta, &response_id, &model, now);
+                    let data = serde_json::to_string(&chunk).unwrap_or_default();
+                    vec![Event::default().data(data)]
                 }
-            });
-            Ok(Event::default().data(error_data.to_string()))
-        }
-    });
+                Ok(StreamEvent::Usage(usage)) => {
+                    let chunk = convert::openai::usage_to_openai_chunk(&usage, &response_id, &model, now);
+                    let data = serde_json::to_string(&chunk).unwrap_or_default();
+                    vec![Event::default().data(data)]
+                }
+                Ok(StreamEvent::Done) => marker
+                    .take()
+                    .into_iter()
+                    .chain(std::iter::once(Event::default().data("[DONE]")))
+                    .collect(),
+                // Billing-only, consumed before the stream reaches a handler
+                Ok(StreamEvent::PromptTokens(_)) => vec![Event::default().comment("")],
+                Err(e) => {
+                    use synapse_core::HttpError;
+
+                    let error_data = serde_json::json!({
+                        "error": {
+                            "message": e.client_message(),
+                            "type": "streaming_error"
+                        }
+                    });
+                    vec![Event::default().data(error_data.to_string())]
+                }
+            };
+            futures_util::stream::iter(events.into_iter().map(Ok))
+        })
+        .chain(end_marker.at_end());
 
     Sse::new(event_stream).keep_alive(KeepAlive::default())
+}
+
+/// The end-of-stream charge marker, emitted once: before the stream's
+/// terminal event, or at its end when it has none
+#[derive(Clone)]
+struct ChargeMarker(std::sync::Arc<std::sync::Mutex<Option<Event>>>);
+
+impl ChargeMarker {
+    fn new(event: Option<Event>) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(event)))
+    }
+
+    /// The marker, unless it was already emitted
+    fn take(&self) -> Option<Event> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    /// The marker at the end of a stream that never emitted it
+    fn at_end(self) -> impl Stream<Item = Result<Event, axum::Error>> {
+        futures_util::stream::iter(std::iter::once(())).filter_map(move |()| {
+            let event = self.take().map(Ok);
+            std::future::ready(event)
+        })
+    }
 }
 
 /// Convert an LLM error to an `OpenAI`-style JSON error response
@@ -196,65 +241,85 @@ async fn anthropic_messages(
     }
 
     let internal_request: CompletionRequest = wire_request.into();
+    let (context, charges) = with_charge_ledger(context);
 
-    if is_stream {
+    let response = if is_stream {
         match state.complete_stream(internal_request, context).await {
-            Ok((actual_model, stream)) => anthropic_stream_response(stream, actual_model).into_response(),
+            Ok((actual_model, stream)) => {
+                anthropic_stream_response(stream, actual_model, &charges.ids()).into_response()
+            }
             Err(e) => error_to_anthropic_response(e),
         }
     } else {
-        let (context, charges) = with_charge_ledger(context);
         match state.complete(internal_request, context).await {
             Ok(response) => {
                 let cost = response.usage.as_ref().and_then(|usage| usage.cost);
                 let wire_response: AnthropicResponse = response.into();
-                with_charge_header(with_cost_headers(Json(wire_response).into_response(), cost), &charges)
+                with_cost_headers(json_with_charges(wire_response, &charges), cost)
             }
             Err(e) => error_to_anthropic_response(e),
         }
-    }
+    };
+    with_charge_header(response, &charges)
 }
 
+/// Name of the SSE event carrying an Anthropic-format stream's charge ids
+pub const CHARGE_EVENT: &str = "synapse_charge";
+
 /// Build a streaming SSE response in Anthropic format
+///
+/// The stream's charge ids are repeated at its end as a named
+/// `synapse_charge` event (`{"type":"synapse_charge","charge_ids":[...]}`)
+/// just before `message_stop`. Anthropic-format clients skip event types
+/// they do not know
 fn anthropic_stream_response(
     stream: std::pin::Pin<Box<dyn Stream<Item = Result<StreamEvent, LlmError>> + Send>>,
     model: String,
-) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
+    charge_ids: &[String],
+) -> Sse<impl Stream<Item = Result<Event, axum::Error>> + use<>> {
     let response_id = format!("msg_{}", uuid_simple());
+    let marker = ChargeMarker::new((!charge_ids.is_empty()).then(|| {
+        let data = serde_json::json!({ "type": CHARGE_EVENT, crate::charge::CHARGE_IDS_FIELD: charge_ids });
+        Event::default().event(CHARGE_EVENT).data(data.to_string())
+    }));
+    let end_marker = marker.clone();
 
-    let event_stream = stream.flat_map(move |result| match result {
-        Ok(event) => {
-            let anthropic_events =
-                convert::anthropic::internal_to_anthropic_stream_events(&event, &model, &response_id);
+    let event_stream = stream
+        .flat_map(move |result| match result {
+            Ok(event) => {
+                let anthropic_events =
+                    convert::anthropic::internal_to_anthropic_stream_events(&event, &model, &response_id);
 
-            let sse_events: Vec<Result<Event, axum::Error>> = if anthropic_events.is_empty() {
-                vec![Ok(Event::default().comment(""))]
-            } else {
-                anthropic_events
-                    .into_iter()
-                    .map(|anthropic_event| {
+                let mut sse_events: Vec<Result<Event, axum::Error>> = Vec::new();
+                if matches!(event, StreamEvent::Done) {
+                    sse_events.extend(marker.take().map(Ok));
+                }
+                if anthropic_events.is_empty() {
+                    sse_events.push(Ok(Event::default().comment("")));
+                } else {
+                    sse_events.extend(anthropic_events.into_iter().map(|anthropic_event| {
                         let event_type = anthropic_event_type(&anthropic_event);
                         let data = serde_json::to_string(&anthropic_event).unwrap_or_default();
                         Ok(Event::default().event(event_type).data(data))
-                    })
-                    .collect()
-            };
-
-            futures_util::stream::iter(sse_events)
-        }
-        Err(e) => {
-            use synapse_core::HttpError;
-
-            let error_data = serde_json::json!({
-                "type": "error",
-                "error": {
-                    "type": "streaming_error",
-                    "message": e.client_message()
+                    }));
                 }
-            });
-            futures_util::stream::iter(vec![Ok(Event::default().event("error").data(error_data.to_string()))])
-        }
-    });
+
+                futures_util::stream::iter(sse_events)
+            }
+            Err(e) => {
+                use synapse_core::HttpError;
+
+                let error_data = serde_json::json!({
+                    "type": "error",
+                    "error": {
+                        "type": "streaming_error",
+                        "message": e.client_message()
+                    }
+                });
+                futures_util::stream::iter(vec![Ok(Event::default().event("error").data(error_data.to_string()))])
+            }
+        })
+        .chain(end_marker.at_end());
 
     Sse::new(event_stream).keep_alive(KeepAlive::default())
 }
@@ -304,26 +369,33 @@ fn with_cost_headers(mut response: Response, cost: Option<RequestCost>) -> Respo
     response
 }
 
-/// Install a fresh charge ledger on a non-streamed request, so the wallet
-/// debits its settlement makes can be reported back on the response
+/// Install a fresh charge ledger on a request, so its wallet charges can be
+/// reported back on the response
 fn with_charge_ledger(mut context: RequestContext) -> (RequestContext, ChargeLedger) {
-    let ledger = ChargeLedger::default();
-    context.parts.extensions.insert(ledger.clone());
+    let ledger = ChargeLedger::install(&mut context.parts.extensions);
     (context, ledger)
 }
 
-/// Report a non-streamed request's wallet debits ([`CHARGE_ID_HEADER`]), so
-/// the caller can reverse the charge of a call it could not use. Nothing is
-/// added when nothing was debited
+/// Report a request's wallet charges ([`CHARGE_ID_HEADER`]), so the caller
+/// can reverse the charge of a call it could not use: a non-streamed
+/// response's settled debits, a stream's hold (settled when it ends), or a
+/// failed request's partly served attempt. Nothing is added when nothing was
+/// charged
 fn with_charge_header(mut response: Response, charges: &ChargeLedger) -> Response {
-    let ids = charges.ids();
-    if ids.is_empty() {
-        return response;
-    }
-    if let Ok(value) = http::HeaderValue::from_str(&ids.join(", ")) {
-        response.headers_mut().insert(CHARGE_ID_HEADER, value);
-    }
+    charges.write_header(response.headers_mut());
     response
+}
+
+/// A non-streamed JSON response carrying its charge ids as a top-level
+/// `charge_ids` array
+fn json_with_charges<T: serde::Serialize>(body: T, charges: &ChargeLedger) -> Response {
+    serde_json::to_value(&body).map_or_else(
+        |_| Json(&body).into_response(),
+        |mut value| {
+            charges.write_field(&mut value);
+            Json(value).into_response()
+        },
+    )
 }
 
 /// A non-negative amount as a plain decimal with at most `places` decimal

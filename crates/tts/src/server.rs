@@ -134,7 +134,7 @@ impl Server {
             // Marked up by the vendor the provider calls, like its BYOK key
             let charged_usd = self.charge(context, vendor, base_cost);
             self.record_usage(context, pname, model_id, char_count, &request_id);
-            Self::settle_spend(held, pname, model_id, charged_usd).await;
+            Self::settle_spend(context, held, pname, model_id, charged_usd).await;
             synapse_core::report_served_usage(
                 &context.parts.extensions,
                 synapse_core::ServedUsage {
@@ -241,18 +241,22 @@ impl Server {
         });
     }
 
-    /// Settle the reservation at the actual cost of the served request
+    /// Settle the reservation at the actual cost of the served request,
+    /// recording its wallet charge on the request's charge ledger
     #[cfg(feature = "billing")]
     async fn settle_spend(
+        context: &RequestContext,
         held: Option<synapse_billing::Reservation>,
         provider_name: &str,
         model_id: &str,
         actual_cost: f64,
     ) {
-        if let Some(reservation) = held {
-            reservation
-                .settle(actual_cost.max(0.0), &format!("{provider_name}/{model_id}"))
-                .await;
+        if let Some(reservation) = held
+            && let Some(charge_id) = reservation
+                .settle_charge(actual_cost.max(0.0), &format!("{provider_name}/{model_id}"))
+                .await
+        {
+            synapse_core::record_charge(&context.parts.extensions, &charge_id);
         }
     }
 }

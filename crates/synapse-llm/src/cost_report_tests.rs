@@ -264,16 +264,88 @@ async fn a_byok_request_names_no_charge() {
     assert!(header(&response, CHARGE_ID_HEADER).is_none());
 }
 
+/// The hold keys of the wallet holds Aether received
+async fn hold_keys(aether: &MockServer) -> Vec<String> {
+    aether
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path().ends_with("/holds"))
+        .filter_map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).ok())
+        .filter_map(|body| body["holdKey"].as_str().map(str::to_owned))
+        .collect()
+}
+
 #[tokio::test]
-async fn a_streamed_response_names_no_charge_in_headers() {
+async fn a_streamed_response_names_its_charge_up_front_and_at_its_end() {
+    for uri in ["/v1/chat/completions", "/v1/messages"] {
+        let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+        mount_streamed_completion(&provider).await;
+        mount_wallet(&aether).await;
+        mount_usage_meters(&aether).await;
+        let router =
+            llm_router(llm_state(&provider, &aether).await).layer(axum::Extension(context("facet", "user", "usr_1")));
+
+        let response = router.oneshot(post(uri, &chat(true))).await.unwrap();
+
+        // The hold's key, in the initial headers, is the key its settlement
+        // debit is written under
+        let holds = hold_keys(&aether).await;
+        assert_eq!(holds.len(), 1, "{uri}: one hold");
+        assert_eq!(header(&response, CHARGE_ID_HEADER), Some(holds[0].as_str()), "{uri}");
+
+        let sse = body_text(response).await;
+        // Settled before the stream reported its end
+        assert_eq!(debit_keys(&aether).await, holds, "{uri}: settled under the hold key");
+
+        if uri == "/v1/chat/completions" {
+            let marker = format!(": {CHARGE_ID_HEADER}: {}", holds[0]);
+            let marker_at = sse.find(&marker).expect("a charge comment line");
+            let done_at = sse.find("data: [DONE]").expect("the terminal event");
+            assert!(marker_at < done_at, "the charge comment precedes [DONE]: {sse}");
+        } else {
+            let marker = sse
+                .split("\n\n")
+                .find(|event| event.starts_with("event: synapse_charge"))
+                .expect("a synapse_charge event");
+            let data: serde_json::Value =
+                serde_json::from_str(marker.lines().find_map(|l| l.strip_prefix("data: ")).unwrap()).unwrap();
+            assert_eq!(data["charge_ids"], serde_json::json!([holds[0]]));
+            let marker_at = sse.find("event: synapse_charge").unwrap();
+            let stop_at = sse.find("event: message_stop").expect("the terminal event");
+            assert!(marker_at < stop_at, "the charge event precedes message_stop: {sse}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_non_streamed_response_lists_its_charges_in_the_body() {
     let (provider, aether) = (MockServer::start().await, MockServer::start().await);
-    mount_streamed_completion(&provider).await;
+    mount_completion(&provider, 1).await;
     mount_wallet(&aether).await;
     mount_usage_meters(&aether).await;
     let router =
         llm_router(llm_state(&provider, &aether).await).layer(axum::Extension(context("facet", "user", "usr_1")));
 
+    let response = router
+        .oneshot(post("/v1/chat/completions", &chat(false)))
+        .await
+        .unwrap();
+
+    let body: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+    assert_eq!(body["charge_ids"], serde_json::json!(debit_keys(&aether).await));
+}
+
+#[tokio::test]
+async fn a_byok_stream_names_no_charge() {
+    let (provider, aether) = (MockServer::start().await, MockServer::start().await);
+    mount_streamed_completion(&provider).await;
+    mount_usage_meters(&aether).await;
+    let router = llm_router(llm_state(&provider, &aether).await).layer(axum::Extension(byok_context()));
+
     let response = router.oneshot(post("/v1/chat/completions", &chat(true))).await.unwrap();
 
     assert!(header(&response, CHARGE_ID_HEADER).is_none());
+    assert!(!body_text(response).await.contains(CHARGE_ID_HEADER));
 }

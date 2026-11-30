@@ -22,13 +22,18 @@ use crate::types::{CompletionRequest, StreamEvent};
 /// Managed state over one mock provider of `provider_type`, pricing `MODEL`
 /// at $1000/Mtok in and $2000/Mtok out with a 2.0 product margin
 async fn state(provider_type: LlmProviderType, provider: &MockServer, aether: &MockServer) -> LlmState {
+    state_at(provider_type, &provider.uri(), aether).await
+}
+
+/// [`state`] over a provider at `provider_uri`
+async fn state_at(provider_type: LlmProviderType, provider_uri: &str, aether: &MockServer) -> LlmState {
     let mut config = LlmConfig::default();
     config.providers.insert(
         "mock".to_owned(),
         LlmProviderConfig {
             provider_type,
             api_key: Some(SecretString::from("provider-key")),
-            base_url: Some(format!("{}/v1", provider.uri()).parse().unwrap()),
+            base_url: Some(format!("{provider_uri}/v1").parse().unwrap()),
             models: ModelConfig::default(),
             headers: Vec::new(),
             forward_authorization: false,
@@ -294,4 +299,78 @@ async fn a_managed_request_without_an_output_limit_is_bounded() {
         .await
         .unwrap();
     let _: Vec<_> = stream.collect().await;
+}
+
+/// A provider that starts a stream, sends `body`, then drops the connection
+/// mid-response, which the gateway sees as an upstream error mid-stream
+async fn provider_failing_mid_stream(body: String) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let body = body.clone();
+            tokio::spawn(async move {
+                // Read the whole request (headers, then its content length)
+                let mut request = Vec::new();
+                let mut buf = vec![0_u8; 16 * 1024];
+                loop {
+                    let Ok(n) = socket.read(&mut buf).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                let (name, value) = l.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+                let chunk = format!("{:x}\r\n{body}\r\n", body.len());
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(chunk.as_bytes()).await;
+                let _ = socket.flush().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                // Dropped without the final chunk: the response is cut off
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_provider_error_mid_stream_is_charged_only_the_output_delivered() {
+    let aether = MockServer::start().await;
+    let provider = provider_failing_mid_stream(sse(&[openai_chunk("12345678")])).await;
+    mount_balance(&aether).await;
+    mount_usage_meters(&aether).await;
+    // Only the 8 chars streamed (2 tokens): $0.004 upstream, $0.008 retail,
+    // never the 1000-token prompt estimate ($2.008 before)
+    expect_one_debit(&aether, 0.008).await;
+
+    let state = state_at(LlmProviderType::Openai, &provider, &aether).await;
+    let (_, mut stream) = state
+        .complete_stream(request(true), context("facet", "user", "usr_1"))
+        .await
+        .unwrap();
+    let mut errors = 0;
+    while let Some(item) = stream.next().await {
+        errors += usize::from(item.is_err());
+    }
+    drop(stream);
+
+    assert_eq!(errors, 1, "the upstream error reached the client");
+    wait_for(&aether, DEDUCT, 1).await;
 }

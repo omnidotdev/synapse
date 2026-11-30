@@ -17,11 +17,23 @@
 //!   text and tool arguments. Hidden reasoning the provider does not stream
 //!   cannot be counted, so a reasoning stream cut off early is underbilled by
 //!   its unstreamed thinking
+//!
+//! A stream the provider fails partway is charged only what it delivered:
+//! the provider's reported usage when it reported any, else the output
+//! streamed to the client, never the pre-request prompt estimate.
+//!
+//! A stream that ends normally (its terminal `Done`, or the end of a stream
+//! that has none) holds that terminal event back until its settlement has
+//! been attempted, for at most [`SETTLE_WAIT`], so the wallet debit exists
+//! by the time the client sees the stream end and a product can reverse it
+//! right away. A stream dropped early settles in the background
 
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
-use futures_util::Stream;
+use futures_util::{FutureExt, Stream};
 
 use crate::error::LlmError;
 use crate::state::EventStream;
@@ -30,8 +42,16 @@ use crate::types::{CompletionRequest, CompletionResponse, StreamEvent, Usage};
 /// Characters per estimated output token
 const CHARS_PER_TOKEN: usize = 4;
 
-/// Settles a stream's usage; called exactly once
-pub type Settle = Box<dyn FnOnce(Usage) + Send>;
+/// A stream's settlement in flight
+pub type Settling = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Settles a stream's usage; called exactly once, answering the settlement
+/// to run (the stream waits on it before its terminal event)
+pub type Settle = Box<dyn FnOnce(Usage) -> Settling + Send>;
+
+/// Longest a stream holds its terminal event back for its settlement. Past
+/// it the settlement carries on in the background and the stream ends
+pub const SETTLE_WAIT: Duration = Duration::from_secs(5);
 
 /// What a stream has used so far
 #[derive(Debug, Clone, Default)]
@@ -71,6 +91,34 @@ impl UsageTally {
     /// Whether the provider reported its final usage
     pub const fn has_final_usage(&self) -> bool {
         self.final_usage.is_some()
+    }
+
+    /// The usage to bill for a stream its provider failed partway: only
+    /// what was delivered
+    ///
+    /// The provider's final usage when it reported one, else the prompt
+    /// tokens it reported (never the pre-request estimate) plus the output
+    /// streamed to the client, when `output_delivered` (a cascade attempt
+    /// buffers its output, so none of it reached the client)
+    pub fn billable_after_failure(&self, output_delivered: bool) -> Usage {
+        if let Some(ref usage) = self.final_usage {
+            return Usage {
+                cost: None,
+                ..usage.clone()
+            };
+        }
+        let prompt_tokens = self.prompt_tokens.unwrap_or(0);
+        let completion_tokens = if output_delivered {
+            u32::try_from(self.output_chars.div_ceil(CHARS_PER_TOKEN)).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
+        Usage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+            cost: None,
+        }
     }
 
     /// The usage to bill
@@ -114,7 +162,35 @@ pub struct MeteredStream {
     inner: EventStream,
     tally: UsageTally,
     settle: Option<Settle>,
+    /// The provider failed the stream partway
+    failed: bool,
+    /// The settlement the terminal event is held back for
+    waiting: Option<Waiting>,
+    /// The terminal item held back
+    terminal: Option<Terminal>,
     _hold: Option<Hold>,
+}
+
+/// A stream's terminal item, held back for its settlement
+enum Terminal {
+    /// The terminal `Done` event
+    Done(Result<StreamEvent, LlmError>),
+    /// The end of a stream that has no `Done`
+    End,
+}
+
+impl Terminal {
+    fn into_item(self) -> Option<Result<StreamEvent, LlmError>> {
+        match self {
+            Self::Done(event) => Some(event),
+            Self::End => None,
+        }
+    }
+}
+
+struct Waiting {
+    task: tokio::task::JoinHandle<()>,
+    deadline: Pin<Box<tokio::time::Sleep>>,
 }
 
 impl MeteredStream {
@@ -123,21 +199,65 @@ impl MeteredStream {
             inner,
             tally,
             settle: Some(settle),
+            failed: false,
+            waiting: None,
+            terminal: None,
             _hold: hold,
         }
     }
 
-    fn settle_once(&mut self) {
-        if let Some(settle) = self.settle.take() {
+    /// Start the settlement, once, answering it
+    fn start_settlement(&mut self) -> Option<Settling> {
+        let settle = self.settle.take()?;
+        let usage = if self.failed {
+            let usage = self.tally.billable_after_failure(true);
+            tracing::info!(?usage, "stream failed partway, settling on what it delivered");
+            usage
+        } else {
             if !self.tally.has_final_usage() {
                 tracing::info!(
                     usage = ?self.tally.billable(),
                     "stream ended without final usage, settling on the usage streamed so far"
                 );
             }
-            settle(self.tally.billable());
+            self.tally.billable()
+        };
+        Some(settle(usage))
+    }
+
+    /// Settle without waiting (the stream was dropped)
+    fn settle_in_background(&mut self) {
+        if let Some(settling) = self.start_settlement() {
+            spawn(settling);
         }
     }
+
+    /// Settle, holding `terminal` back until the settlement lands or
+    /// [`SETTLE_WAIT`] passes. Answers `terminal` when there is nothing to
+    /// wait on
+    fn settle_before(&mut self, terminal: Terminal) -> Option<Terminal> {
+        let Some(settling) = self.start_settlement() else {
+            return Some(terminal);
+        };
+        let Some(task) = spawn(settling) else {
+            return Some(terminal);
+        };
+        self.waiting = Some(Waiting {
+            task,
+            deadline: Box::pin(tokio::time::sleep(SETTLE_WAIT)),
+        });
+        self.terminal = Some(terminal);
+        None
+    }
+}
+
+/// Run a settlement on the current runtime
+fn spawn(settling: Settling) -> Option<tokio::task::JoinHandle<()>> {
+    let handle = tokio::runtime::Handle::try_current().ok();
+    if handle.is_none() {
+        tracing::error!("no async runtime to settle a stream; its hold is charged on expiry");
+    }
+    handle.map(|handle| handle.spawn(settling))
 }
 
 impl Stream for MeteredStream {
@@ -146,6 +266,18 @@ impl Stream for MeteredStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         loop {
+            if let Some(waiting) = this.waiting.as_mut() {
+                let settled = waiting.task.poll_unpin(cx).is_ready();
+                if !settled {
+                    if waiting.deadline.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    tracing::warn!("stream settlement still in flight, ending the stream without it");
+                }
+                this.waiting = None;
+                return Poll::Ready(this.terminal.take().and_then(Terminal::into_item));
+            }
+
             match this.inner.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(event))) => {
                     this.tally.observe(&event);
@@ -153,13 +285,24 @@ impl Stream for MeteredStream {
                     if matches!(event, StreamEvent::PromptTokens(_)) {
                         continue;
                     }
+                    if matches!(event, StreamEvent::Done) {
+                        if let Some(terminal) = this.settle_before(Terminal::Done(Ok(event))) {
+                            return Poll::Ready(terminal.into_item());
+                        }
+                        continue;
+                    }
                     return Poll::Ready(Some(Ok(event)));
                 }
-                Poll::Ready(None) => {
-                    this.settle_once();
-                    return Poll::Ready(None);
+                Poll::Ready(Some(Err(e))) => {
+                    this.failed = true;
+                    return Poll::Ready(Some(Err(e)));
                 }
-                other => return other,
+                Poll::Ready(None) => {
+                    if let Some(terminal) = this.settle_before(Terminal::End) {
+                        return Poll::Ready(terminal.into_item());
+                    }
+                }
+                Poll::Pending => return Poll::Pending,
             }
         }
     }
@@ -167,7 +310,7 @@ impl Stream for MeteredStream {
 
 impl Drop for MeteredStream {
     fn drop(&mut self) {
-        self.settle_once();
+        self.settle_in_background();
     }
 }
 
@@ -208,7 +351,10 @@ mod tests {
         let meter = MeteredStream::new(
             stream,
             UsageTally::new(prompt_estimate),
-            Box::new(move |usage| sink.lock().unwrap().push(usage)),
+            Box::new(move |usage| {
+                sink.lock().unwrap().push(usage);
+                Box::pin(async {})
+            }),
             None,
         );
         (meter, settled)
@@ -282,6 +428,108 @@ mod tests {
 
         assert_eq!(errors, 1);
         assert_eq!(tokens(&settled), vec![(50, 2)]);
+    }
+
+    #[tokio::test]
+    async fn a_provider_error_mid_stream_bills_only_the_streamed_output() {
+        // No usage was reported, so the 99-token prompt estimate is not
+        // billed: only the 8 chars (2 tokens) the client received
+        let (mut meter, settled) = metered(
+            vec![
+                Ok(text("12345678")),
+                Err(LlmError::Streaming("connection reset".to_owned())),
+            ],
+            99,
+        );
+
+        while meter.next().await.is_some() {}
+        drop(meter);
+
+        assert_eq!(tokens(&settled), vec![(0, 2)]);
+    }
+
+    #[tokio::test]
+    async fn a_provider_error_after_final_usage_bills_the_reported_usage() {
+        let (mut meter, settled) = metered(
+            vec![
+                Ok(text("12345678")),
+                Ok(usage(40, 7)),
+                Err(LlmError::Streaming("connection reset".to_owned())),
+            ],
+            99,
+        );
+
+        while meter.next().await.is_some() {}
+
+        assert_eq!(tokens(&settled), vec![(40, 7)]);
+    }
+
+    #[tokio::test]
+    async fn the_terminal_event_waits_for_the_settlement() {
+        let landed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&landed);
+        let stream: EventStream = Box::pin(futures_util::stream::iter(vec![
+            Ok(text("hi")),
+            Ok(usage(1, 1)),
+            Ok(StreamEvent::Done),
+        ]));
+        let mut meter = MeteredStream::new(
+            stream,
+            UsageTally::new(0),
+            Box::new(move |_| {
+                Box::pin(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                })
+            }),
+            None,
+        );
+
+        let mut saw_done = false;
+        while let Some(event) = meter.next().await {
+            if matches!(event, Ok(StreamEvent::Done)) {
+                saw_done = true;
+                assert!(
+                    landed.load(std::sync::atomic::Ordering::SeqCst),
+                    "settled before the stream reports its end"
+                );
+            }
+        }
+        assert!(saw_done);
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_done_settles_before_it_ends() {
+        let landed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&landed);
+        let stream: EventStream = Box::pin(futures_util::stream::iter(vec![Ok(text("hi"))]));
+        let mut meter = MeteredStream::new(
+            stream,
+            UsageTally::new(0),
+            Box::new(move |_| {
+                Box::pin(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                })
+            }),
+            None,
+        );
+
+        while meter.next().await.is_some() {}
+
+        assert!(landed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_failed_cascade_attempt_bills_only_its_reported_prompt() {
+        let mut tally = UsageTally::new(500);
+        tally.observe(&text("buffered, never delivered"));
+        let usage = tally.billable_after_failure(false);
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (0, 0));
+
+        tally.observe(&StreamEvent::PromptTokens(30));
+        let usage = tally.billable_after_failure(false);
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (30, 0));
     }
 
     #[tokio::test]
@@ -370,7 +618,7 @@ mod tests {
         let meter = MeteredStream::new(
             stream,
             UsageTally::new(0),
-            Box::new(|_| {}),
+            Box::new(|_| Box::pin(async {})),
             Some(Box::new(Arc::clone(&held))),
         );
         assert_eq!(Arc::strong_count(&held), 2);

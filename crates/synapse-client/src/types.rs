@@ -1,4 +1,15 @@
+use std::pin::Pin;
+
+use bytes::Bytes;
+use futures::Stream;
 use serde::{Deserialize, Serialize};
+
+/// Response header naming a billed request's wallet charges
+///
+/// Comma-separated ids, each the idempotency key of one wallet debit, which a
+/// product passes to Aether's charge reversal to refund a call it could not
+/// use. Absent when the request spends no wallet
+pub const CHARGE_ID_HEADER: &str = "x-synapse-charge-id";
 
 // -- Chat completion request types --
 
@@ -106,6 +117,10 @@ pub struct ChatResponse {
     pub choices: Vec<Choice>,
     /// Token usage statistics
     pub usage: Option<Usage>,
+    /// Wallet charges the request settled (see [`CHARGE_ID_HEADER`]), empty
+    /// when it spent no wallet
+    #[serde(default)]
+    pub charge_ids: Vec<String>,
 }
 
 /// A single completion choice
@@ -292,6 +307,51 @@ pub enum ChatEvent {
     },
     /// Error during streaming
     Error(String),
+}
+
+/// A streamed chat completion and the wallet charge it is billed under
+pub struct ChatStream {
+    /// The stream's wallet charges, read from its response headers (see
+    /// [`CHARGE_ID_HEADER`]). The debit is settled when the stream ends, so
+    /// a reversal made before then (or right after) can answer not found
+    /// and is retried briefly. Empty when the request spends no wallet
+    pub charge_ids: Vec<String>,
+    /// The stream's events
+    pub events: Pin<Box<dyn Stream<Item = crate::Result<ChatEvent>> + Send>>,
+}
+
+impl std::fmt::Debug for ChatStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatStream")
+            .field("charge_ids", &self.charge_ids)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Synthesized speech and the wallet charge it is billed under
+#[derive(Debug, Clone)]
+pub struct Speech {
+    /// Raw audio bytes
+    pub audio: Bytes,
+    /// Wallet charges the request settled (see [`CHARGE_ID_HEADER`]), empty
+    /// when it spent no wallet
+    pub charge_ids: Vec<String>,
+}
+
+/// The charge ids of a response's [`CHARGE_ID_HEADER`]
+pub(crate) fn charge_ids(headers: &reqwest::header::HeaderMap) -> Vec<String> {
+    headers
+        .get(CHARGE_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 // -- Model types --
@@ -520,6 +580,10 @@ pub struct ImageResponse {
     pub created: u64,
     /// Generated image data
     pub data: Vec<ImageData>,
+    /// Wallet charges the request settled (see [`CHARGE_ID_HEADER`]), empty
+    /// when it spent no wallet
+    #[serde(default)]
+    pub charge_ids: Vec<String>,
 }
 
 /// Single generated image

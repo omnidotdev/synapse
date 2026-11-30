@@ -13,8 +13,9 @@ use url::Url;
 
 use crate::error::{Result, SynapseClientError};
 use crate::types::{
-    ChatEvent, ChatRequest, ChatResponse, EmbedRequest, EmbeddingResponse, ImageRequest, ImageResponse, McpTool, Model,
-    ModelList, SpeechRequest, StreamChunk, ToolResult, ToolSearchResult, Transcription,
+    ChatEvent, ChatRequest, ChatResponse, ChatStream, EmbedRequest, EmbeddingResponse, ImageRequest, ImageResponse,
+    McpTool, Model, ModelList, Speech, SpeechRequest, StreamChunk, ToolResult, ToolSearchResult, Transcription,
+    charge_ids,
 };
 
 /// Backend mode for the Synapse client
@@ -133,6 +134,9 @@ impl SynapseClient {
 
     /// Send a chat completion request (non-streaming)
     ///
+    /// The response's `charge_ids` name the wallet debits it settled, for a
+    /// refund through Aether's charge reversal when the answer is unusable
+    ///
     /// # Errors
     ///
     /// Returns an error if the request fails or the response cannot be parsed
@@ -155,7 +159,13 @@ impl SynapseClient {
                     .send()
                     .await?;
 
-                handle_error(response).await?.json().await.map_err(Into::into)
+                let response = handle_error(response).await?;
+                let header_ids = charge_ids(response.headers());
+                let mut chat: ChatResponse = response.json().await?;
+                if chat.charge_ids.is_empty() {
+                    chat.charge_ids = header_ids;
+                }
+                Ok(chat)
             }
             #[cfg(feature = "embedded")]
             Backend::Embedded { state, .. } => {
@@ -172,7 +182,9 @@ impl SynapseClient {
 
     /// Send a streaming chat completion request
     ///
-    /// Returns a stream of `ChatEvent`s parsed from SSE
+    /// Returns a stream of `ChatEvent`s parsed from SSE. Use
+    /// [`Self::chat_completion_stream_with_charges`] to also read the
+    /// stream's wallet charge
     ///
     /// # Errors
     ///
@@ -181,6 +193,16 @@ impl SynapseClient {
         &self,
         req: &ChatRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent>> + Send>>> {
+        Ok(self.chat_completion_stream_with_charges(req).await?.events)
+    }
+
+    /// Send a streaming chat completion request, answering its events and
+    /// the wallet charges it is billed under (from the response headers)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails
+    pub async fn chat_completion_stream_with_charges(&self, req: &ChatRequest) -> Result<ChatStream> {
         match &self.backend {
             Backend::Remote {
                 base_url,
@@ -198,11 +220,15 @@ impl SynapseClient {
                     .await?;
 
                 let response = handle_error(response).await?;
+                let charge_ids = charge_ids(response.headers());
                 let byte_stream = response.bytes_stream();
 
                 let event_stream = parse_sse_stream(byte_stream);
 
-                Ok(Box::pin(event_stream))
+                Ok(ChatStream {
+                    charge_ids,
+                    events: Box::pin(event_stream),
+                })
             }
             #[cfg(feature = "embedded")]
             Backend::Embedded { state, .. } => {
@@ -212,7 +238,11 @@ impl SynapseClient {
                     .complete_stream(internal_req, context)
                     .await
                     .map_err(|e| crate::embedded::from_llm_error(&e))?;
-                Ok(crate::embedded::stream_to_chat_events(stream))
+                // In-process requests are not billed
+                Ok(ChatStream {
+                    charge_ids: Vec::new(),
+                    events: crate::embedded::stream_to_chat_events(stream),
+                })
             }
         }
     }
@@ -331,12 +361,23 @@ impl SynapseClient {
 
     /// Synthesize text to speech
     ///
-    /// Returns raw audio bytes
+    /// Returns raw audio bytes. Use [`Self::synthesize_with_charges`] to also
+    /// read the wallet charge
     ///
     /// # Errors
     ///
     /// Returns an error if the request fails
     pub async fn synthesize(&self, req: &SpeechRequest) -> Result<Bytes> {
+        Ok(self.synthesize_with_charges(req).await?.audio)
+    }
+
+    /// Synthesize text to speech, answering the audio and the wallet charges
+    /// it is billed under (from the response headers)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails
+    pub async fn synthesize_with_charges(&self, req: &SpeechRequest) -> Result<Speech> {
         match &self.backend {
             Backend::Remote {
                 base_url,
@@ -350,7 +391,12 @@ impl SynapseClient {
                     .send()
                     .await?;
 
-                Ok(handle_error(response).await?.bytes().await?)
+                let response = handle_error(response).await?;
+                let charge_ids = charge_ids(response.headers());
+                Ok(Speech {
+                    audio: response.bytes().await?,
+                    charge_ids,
+                })
             }
             #[cfg(feature = "embedded")]
             Backend::Embedded { tts_server, .. } => {
@@ -381,7 +427,11 @@ impl SynapseClient {
                     .await
                     .map_err(|e| SynapseClientError::Config(format!("TTS: {e}")))?;
 
-                Ok(Bytes::from(resp.audio))
+                // In-process requests are not billed
+                Ok(Speech {
+                    audio: Bytes::from(resp.audio),
+                    charge_ids: Vec::new(),
+                })
             }
         }
     }
@@ -525,6 +575,8 @@ impl SynapseClient {
     // -- Image Generation --
 
     /// Generate images from a text prompt
+    ///
+    /// The response's `charge_ids` name the wallet debits it settled
     pub async fn generate_image(&self, req: &ImageRequest) -> Result<ImageResponse> {
         match &self.backend {
             Backend::Remote {
@@ -539,7 +591,13 @@ impl SynapseClient {
                     .send()
                     .await?;
 
-                handle_error(response).await?.json().await.map_err(Into::into)
+                let response = handle_error(response).await?;
+                let header_ids = charge_ids(response.headers());
+                let mut images: ImageResponse = response.json().await?;
+                if images.charge_ids.is_empty() {
+                    images.charge_ids = header_ids;
+                }
+                Ok(images)
             }
             #[cfg(feature = "embedded")]
             Backend::Embedded { .. } => Err(SynapseClientError::Config(

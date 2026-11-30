@@ -18,13 +18,37 @@ struct Totals {
 
 /// The running charge of one managed request
 #[derive(Debug, Clone, Default)]
-pub struct SpendTab(Arc<Mutex<Totals>>);
+pub struct SpendTab {
+    totals: Arc<Mutex<Totals>>,
+    /// The provider and model the request's reservation was priced on
+    basis: Option<Arc<(String, String)>>,
+}
 
 impl SpendTab {
+    /// A tab for a request whose reservation was priced on `provider/model`
+    ///
+    /// An attempt served by a model with no price of its own (never
+    /// expected: an unpriced model is not served to a managed request) is
+    /// charged its reported usage at this model's price, rather than the
+    /// whole reserved estimate
+    pub fn priced_on(provider: &str, model: &str) -> Self {
+        Self {
+            totals: Arc::default(),
+            basis: Some(Arc::new((provider.to_owned(), model.to_owned()))),
+        }
+    }
+
+    /// The provider and model the reservation was priced on
+    pub fn basis(&self) -> Option<(&str, &str)> {
+        self.basis
+            .as_deref()
+            .map(|(provider, model)| (provider.as_str(), model.as_str()))
+    }
+
     /// Add one billed attempt's retail charge, or `None` when it could not be
-    /// priced (it is then charged at the reserved estimate)
+    /// priced at all (it is then charged at the reserved estimate)
     pub fn add(&self, charge_usd: Option<f64>) {
-        let mut totals = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut totals = self.totals.lock().unwrap_or_else(PoisonError::into_inner);
         totals.attempts += 1;
         match charge_usd {
             Some(charge) => totals.charged_usd += charge.max(0.0),
@@ -34,14 +58,14 @@ impl SpendTab {
 
     /// Whether any attempt was billed
     pub fn billed(&self) -> bool {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).attempts > 0
+        self.totals.lock().unwrap_or_else(PoisonError::into_inner).attempts > 0
     }
 
     /// The amount to settle a reservation of `estimate_usd` at: the billed
-    /// total, or the estimate when an attempt could not be priced or none was
-    /// recorded for a served request
+    /// total, or the estimate when an attempt could not be priced at all or
+    /// none was recorded for a served request
     pub fn amount(&self, estimate_usd: f64) -> f64 {
-        let totals = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let totals = self.totals.lock().unwrap_or_else(PoisonError::into_inner);
         if totals.unpriced || totals.attempts == 0 {
             totals.charged_usd.max(estimate_usd)
         } else {
@@ -64,7 +88,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unpriced_attempt_charges_at_least_the_estimate() {
+    fn an_attempt_that_cannot_be_priced_at_all_charges_at_least_the_estimate() {
         let tab = SpendTab::default();
         tab.add(Some(0.25));
         tab.add(None);
@@ -76,5 +100,11 @@ mod tests {
         let tab = SpendTab::default();
         assert!(!tab.billed());
         assert!((tab.amount(1.5) - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_tab_remembers_the_model_its_reservation_was_priced_on() {
+        assert_eq!(SpendTab::priced_on("openai", "gpt").basis(), Some(("openai", "gpt")));
+        assert_eq!(SpendTab::default().basis(), None);
     }
 }

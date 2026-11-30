@@ -15,12 +15,13 @@ mod types;
 
 use std::sync::Arc;
 
+use axum::response::{IntoResponse, Response};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Multipart, State, multipart::MultipartRejection},
     routing::post,
 };
-use synapse_core::RequestContext;
+use synapse_core::{ChargeLedger, RequestContext};
 
 pub use edit::{FormPart, ImageEditRequest};
 pub use error::{ImageGenError, Result};
@@ -58,24 +59,25 @@ pub fn endpoint_router() -> Router<Arc<Server>> {
 /// Handle image generation requests
 async fn generate(
     State(server): State<Arc<Server>>,
-    axum::Extension(context): axum::Extension<RequestContext>,
+    axum::Extension(mut context): axum::Extension<RequestContext>,
     Json(request): Json<ImageRequest>,
-) -> Result<Json<ImageResponse>> {
+) -> Result<Response> {
     tracing::debug!("Image generation handler called for model: {}", request.model);
 
+    let charges = ChargeLedger::install(&mut context.parts.extensions);
     let response = server.generate(&request, &context).await?;
 
     tracing::debug!("Image generation complete");
 
-    Ok(Json(response))
+    Ok(with_charges(&response, &charges))
 }
 
 /// Handle image edit requests (multipart form with reference images)
 async fn edit(
     State(server): State<Arc<Server>>,
-    axum::Extension(context): axum::Extension<RequestContext>,
+    axum::Extension(mut context): axum::Extension<RequestContext>,
     multipart: std::result::Result<Multipart, MultipartRejection>,
-) -> Result<Json<ImageResponse>> {
+) -> Result<Response> {
     let parts = read_form(multipart.map_err(|e| ImageGenError::InvalidRequest(e.body_text()))?).await?;
     let request = ImageEditRequest::from_parts(parts)?;
 
@@ -85,11 +87,27 @@ async fn edit(
         "Image edit handler called"
     );
 
+    let charges = ChargeLedger::install(&mut context.parts.extensions);
     let response = server.edit(&request, &context).await?;
 
     tracing::debug!("Image edit complete");
 
-    Ok(Json(response))
+    Ok(with_charges(&response, &charges))
+}
+
+/// An image response naming its wallet charges, in the charge id header and
+/// a top-level `charge_ids` array, so a product can reverse the charge of an
+/// image it could not use
+fn with_charges(response: &ImageResponse, charges: &ChargeLedger) -> Response {
+    let mut response = serde_json::to_value(response).map_or_else(
+        |_| Json(response).into_response(),
+        |mut body| {
+            charges.write_field(&mut body);
+            Json(body).into_response()
+        },
+    );
+    charges.write_header(response.headers_mut());
+    response
 }
 
 /// Read every part of a multipart form

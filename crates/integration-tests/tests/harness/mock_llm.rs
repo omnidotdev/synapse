@@ -67,6 +67,7 @@ impl MockLlm {
             .route("/v1/models", routing::get(handle_models))
             .route("/v1/embeddings", routing::post(handle_embeddings))
             .route("/v1/images/generations", routing::post(handle_imagegen))
+            .route("/v1/audio/speech", routing::post(handle_speech))
             .route(
                 "/v1/images/edits",
                 routing::post(handle_image_edit).layer(axum::extract::DefaultBodyLimit::disable()),
@@ -630,6 +631,14 @@ async fn handle_imagegen(
     };
 
     Json(response)
+}
+
+/// Bytes the mock returns for every speech synthesis
+pub const MOCK_AUDIO: &[u8] = b"ID3mock-audio";
+
+async fn handle_speech(State(state): State<Arc<MockLlmState>>) -> impl IntoResponse {
+    state.request_count.fetch_add(1, Ordering::Relaxed);
+    ([(axum::http::header::CONTENT_TYPE, "audio/mpeg")], MOCK_AUDIO)
 }
 
 /// Usage the mock reports for every image edit: 10,000 image and 50 text

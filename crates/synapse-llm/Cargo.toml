@@ -50,7 +50,7 @@ uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 synapse-cache = { workspace = true, features = ["test-util"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
 tower = { workspace = true, features = ["util"] }
 wiremock = "0.6"
 
