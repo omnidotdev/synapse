@@ -376,9 +376,9 @@ async fn a_gpt_image_generation_reports_its_cost_and_debits_it() {
     )
     .await;
 
-    // No usage reported: the low 1024x1024 image ($0.005) plus 2 prompt
-    // tokens at $2/M
-    assert_cost_matches_debit(&response, &aether, 0.005 + 2.0 * 2.0 / 1_000_000.0).await;
+    // No usage reported, so charged as held: the low 1024x1024 image
+    // ($0.005) plus the 5-byte prompt and 64 tokens of overhead at $2/M
+    assert_cost_matches_debit(&response, &aether, 0.005 + 69.0 * 2.0 / 1_000_000.0).await;
     assert_eq!(charge_header(&response), Some(settled_key(&aether).await));
     let body: serde_json::Value = response.json().await.unwrap();
     assert!(body["data"][0]["b64_json"].is_string());
