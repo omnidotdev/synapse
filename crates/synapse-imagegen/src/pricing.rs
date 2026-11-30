@@ -1,12 +1,16 @@
 //! Upstream prices for image models, used to bill managed image requests
 //!
 //! Source: the `OpenAI` API pricing page (Image tokens, Standard tier) and the
-//! image generation guide's per-image cost table, both read 2026-11-13:
+//! image generation guide's per-image cost tables, read 2026-11-13 and, for
+//! the GPT Image 2 line, 2026-11-30:
 //! <https://developers.openai.com/api/docs/pricing>
 //! <https://developers.openai.com/api/docs/guides/image-generation#calculating-costs>
 //!
 //! Only models listed here are billable on Omni's key; a managed generation
-//! or edit for any other model is refused before the provider is called
+//! or edit for any other model is refused before the provider is called.
+//! A model its provider has retired (see `synapse_core::lifecycle`) is
+//! removed from this table: `gpt-image-1`, `dall-e-2`, and `dall-e-3` are
+//! retired and no longer priced
 
 use crate::types::ImageUsage;
 
@@ -53,12 +57,18 @@ const GPT_IMAGE_1_5: GptImagePrice = GptImagePrice {
     per_image: [[0.009, 0.013, 0.013], [0.034, 0.05, 0.05], [0.133, 0.2, 0.2]],
 };
 
-const GPT_IMAGE_1: GptImagePrice = GptImagePrice {
+/// The GPT Image 2 line (`gpt-image-2`, the 2.5 and 2.6 Sunburst and Flare
+/// models) shares one token price. `OpenAI` publishes a per-image table only
+/// for `gpt-image-2` (its "Historical output costs"); the later models bill
+/// the same $30 per million output tokens and publish only a calculator, so
+/// the table estimates their holds too, and the charge always uses the
+/// usage they report
+const GPT_IMAGE_2: GptImagePrice = GptImagePrice {
     text_input_per_mtok: 5.00,
-    image_input_per_mtok: 10.00,
+    image_input_per_mtok: 8.00,
     text_output_per_mtok: None,
-    image_output_per_mtok: 40.00,
-    per_image: [[0.011, 0.016, 0.016], [0.042, 0.063, 0.063], [0.167, 0.25, 0.25]],
+    image_output_per_mtok: 30.00,
+    per_image: [[0.006, 0.005, 0.005], [0.053, 0.041, 0.041], [0.211, 0.165, 0.165]],
 };
 
 const GPT_IMAGE_1_MINI: GptImagePrice = GptImagePrice {
@@ -69,34 +79,28 @@ const GPT_IMAGE_1_MINI: GptImagePrice = GptImagePrice {
     per_image: [[0.005, 0.006, 0.006], [0.011, 0.015, 0.015], [0.036, 0.052, 0.052]],
 };
 
+/// Every billable image model, for checks against provider shutdowns
+#[cfg(test)]
+pub const PRICED_MODELS: &[&str] = &[
+    "gpt-image-1.5",
+    "gpt-image-1-mini",
+    "gpt-image-2",
+    "gpt-image-2.5-sunburst",
+    "gpt-image-2.5-flare",
+    "gpt-image-2.6-sunburst",
+    "gpt-image-2.6-flare",
+];
+
 /// Prices for a bare model id (no `provider/` prefix), if it is billable
 pub fn gpt_image_price(model: &str) -> Option<&'static GptImagePrice> {
     match model {
         "gpt-image-1.5" => Some(&GPT_IMAGE_1_5),
-        "gpt-image-1" => Some(&GPT_IMAGE_1),
         "gpt-image-1-mini" => Some(&GPT_IMAGE_1_MINI),
-        _ => None,
-    }
-}
-
-/// Per-image price in USD of a flat-priced (DALL-E) generation, if the model
-/// is billable
-///
-/// An unrecognized size or quality is priced at the model's most expensive
-/// option, so a charge never falls below what the provider bills
-pub fn per_image_price(model: &str, size: &str, quality: &str) -> Option<f64> {
-    let hd = quality == "hd";
-    match model {
-        "dall-e-3" => Some(match (size, hd) {
-            ("1024x1024", false) => 0.040,
-            ("1024x1024", true) | ("1024x1792" | "1792x1024", false) => 0.080,
-            _ => 0.120,
-        }),
-        "dall-e-2" => Some(match size {
-            "256x256" => 0.016,
-            "512x512" => 0.018,
-            _ => 0.020,
-        }),
+        "gpt-image-2"
+        | "gpt-image-2.5-sunburst"
+        | "gpt-image-2.5-flare"
+        | "gpt-image-2.6-sunburst"
+        | "gpt-image-2.6-flare" => Some(&GPT_IMAGE_2),
         _ => None,
     }
 }
@@ -203,15 +207,29 @@ mod tests {
     fn only_published_gpt_image_models_are_priced() {
         assert!(gpt_image_price("gpt-image-1.5").is_some());
         assert!(gpt_image_price("gpt-image-1-mini").is_some());
-        assert!(gpt_image_price("gpt-image-1").is_some());
+        assert!(gpt_image_price("gpt-image-2.6-flare").is_some());
+        assert!(gpt_image_price("gpt-image-1").is_none(), "retired");
         assert!(gpt_image_price("openai/gpt-image-1.5").is_none());
         assert!(gpt_image_price("dall-e-3").is_none());
-        assert!(gpt_image_price("gpt-image-2").is_none());
+        assert!(gpt_image_price("gpt-image-3").is_none());
     }
 
     #[test]
-    fn gpt_image_1_follows_its_published_per_image_table() {
-        let price = gpt_image_price("gpt-image-1").unwrap();
+    fn no_priced_model_is_retired() {
+        for model in PRICED_MODELS {
+            assert!(gpt_image_price(model).is_some(), "{model} is listed but unpriced");
+            let past = synapse_core::lifecycle::shut_down_before_today(model);
+            assert!(
+                past.is_none(),
+                "{model} was retired on {:?}; remove its price",
+                past.map(|s| s.date)
+            );
+        }
+    }
+
+    #[test]
+    fn gpt_image_2_follows_its_published_per_image_table() {
+        let price = gpt_image_price("gpt-image-2.6-flare").unwrap();
         let input = |quality, size| EstimateInput {
             quality: Some(quality),
             size: Some(size),
@@ -220,19 +238,19 @@ mod tests {
             high_fidelity: false,
             prompt_chars: 0,
         };
-        assert!(close(price.estimate_usd(&input("low", "1024x1024")), 0.011));
-        assert!(close(price.estimate_usd(&input("low", "1536x1024")), 0.016));
-        assert!(close(price.estimate_usd(&input("medium", "1024x1024")), 0.042));
-        assert!(close(price.estimate_usd(&input("medium", "1024x1536")), 0.063));
-        assert!(close(price.estimate_usd(&input("high", "1024x1024")), 0.167));
-        assert!(close(price.estimate_usd(&input("high", "1536x1024")), 0.25));
+        assert!(close(price.estimate_usd(&input("low", "1024x1024")), 0.006));
+        assert!(close(price.estimate_usd(&input("low", "1536x1024")), 0.005));
+        assert!(close(price.estimate_usd(&input("medium", "1024x1024")), 0.053));
+        assert!(close(price.estimate_usd(&input("medium", "1024x1536")), 0.041));
+        assert!(close(price.estimate_usd(&input("high", "1024x1024")), 0.211));
+        assert!(close(price.estimate_usd(&input("high", "1536x1024")), 0.165));
         // `auto` reserves the most expensive option
-        assert!(close(price.estimate_usd(&input("auto", "auto")), 0.25));
+        assert!(close(price.estimate_usd(&input("auto", "auto")), 0.211));
     }
 
     #[test]
-    fn gpt_image_1_usage_is_billed_at_its_token_rates() {
-        let price = gpt_image_price("gpt-image-1").unwrap();
+    fn gpt_image_2_usage_is_billed_at_its_token_rates() {
+        let price = gpt_image_price("gpt-image-2.6-sunburst").unwrap();
         let usage = ImageUsage {
             input_tokens: 50,
             output_tokens: 4160,
@@ -243,32 +261,8 @@ mod tests {
             }),
             output_tokens_details: None,
         };
-        let expected = (50.0 * 5.0 + 4160.0 * 40.0) / 1_000_000.0;
+        let expected = (50.0 * 5.0 + 4160.0 * 30.0) / 1_000_000.0;
         assert!(close(price.usage_usd(&usage), expected));
-    }
-
-    #[test]
-    fn dall_e_is_priced_per_image_by_size_and_quality() {
-        assert!(per_image_price("dall-e-3", "1024x1024", "standard").is_some_and(|usd| close(usd, 0.04)));
-        assert!(per_image_price("dall-e-3", "1792x1024", "standard").is_some_and(|usd| close(usd, 0.08)));
-        assert!(per_image_price("dall-e-3", "1024x1024", "hd").is_some_and(|usd| close(usd, 0.08)));
-        assert!(per_image_price("dall-e-3", "1024x1792", "hd").is_some_and(|usd| close(usd, 0.12)));
-        assert!(per_image_price("dall-e-2", "256x256", "standard").is_some_and(|usd| close(usd, 0.016)));
-        assert!(per_image_price("dall-e-2", "512x512", "standard").is_some_and(|usd| close(usd, 0.018)));
-        assert!(per_image_price("dall-e-2", "1024x1024", "standard").is_some_and(|usd| close(usd, 0.02)));
-    }
-
-    #[test]
-    fn an_unrecognized_dall_e_option_is_priced_at_its_dearest() {
-        assert!(per_image_price("dall-e-3", "auto", "standard").is_some_and(|usd| close(usd, 0.12)));
-        assert!(per_image_price("dall-e-2", "2048x2048", "standard").is_some_and(|usd| close(usd, 0.02)));
-    }
-
-    #[test]
-    fn other_models_have_no_per_image_price() {
-        assert!(per_image_price("gpt-image-1", "1024x1024", "high").is_none());
-        assert!(per_image_price("flux-pro", "1024x1024", "standard").is_none());
-        assert!(per_image_price("openai/dall-e-3", "1024x1024", "standard").is_none());
     }
 
     #[test]

@@ -61,6 +61,12 @@ impl Server {
         request: SpeechRequest,
         context: &RequestContext,
     ) -> crate::error::Result<SpeechResponse> {
+        // A model its provider has retired is refused with its replacement,
+        // before any hold or provider call
+        if let Some(retired) = synapse_core::lifecycle::retired(&request.model) {
+            return Err(TtsError::InvalidRequest(retired.message()));
+        }
+
         // Extract provider name from model (format: "provider/model")
         let (provider_name, _model_name) = request.model.split_once('/').unwrap_or(("", &request.model));
 

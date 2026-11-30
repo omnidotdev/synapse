@@ -2,11 +2,13 @@
 //!
 //! `OpenAI`'s image models accept different parameters, and an upstream call
 //! with one a model does not take fails outright (a GPT Image model refuses
-//! `response_format`, DALL-E 3 refuses `n` above 1). A request is translated
-//! to what its model accepts before it is priced or sent: equivalent values
-//! are mapped (`hd` quality is `high` on GPT Image, a DALL-E 3 portrait size
+//! `response_format`). A request is translated to what its model accepts
+//! before it is priced or sent: values callers carry over from the retired
+//! DALL-E models are mapped (`hd` quality is `high`, a DALL-E 3 portrait size
 //! is the nearest GPT Image portrait size), and a value with no equivalent is
-//! refused with a clear 400 instead of an upstream error.
+//! refused with a clear 400 instead of an upstream error. The DALL-E models
+//! themselves are retired, so a request naming one is refused before this
+//! (see `synapse_core::lifecycle`).
 //!
 //! Source: the `OpenAI` image generation and edit API references, read
 //! 2026-11-30:
@@ -21,12 +23,16 @@
 //! - `style` and `response_format` are legacy DALL-E parameters, unsupported
 //!   by GPT Image models
 //! - `input_fidelity` is an edit parameter: `high` and `low` on
-//!   `gpt-image-1.5`, while "`gpt-image-1-mini` supports only `low`", its
-//!   default, so it is never sent to `gpt-image-1-mini`
+//!   `gpt-image-1.5`, while "`gpt-image-1-mini` supports only `low`" (its
+//!   default) and `gpt-image-2` must "omit this parameter"; the later GPT
+//!   Image 2 models document no support, so it is sent to `gpt-image-1.5`
+//!   only
+//! - sizes are the three standard GPT Image sizes or `auto`; the custom
+//!   `WIDTHxHEIGHT` sizes and the `xhigh` and `max` qualities of the 2.5 and
+//!   2.6 models have no published price, so they are refused
 //! - `partial_images` only shapes a streamed response, and the gateway
 //!   serves no streamed images, so it is never sent
-//! - `n` (1 to 10) and `user` are accepted by every model, except that
-//!   DALL-E 3 generates one image per request
+//! - `n` (1 to 10) and `user` are accepted by every model
 //!
 //! GPT Image models always return base64 (`b64_json`). A caller that asks
 //! for `response_format: "url"` from one gets the image as a `data:` URL in
@@ -43,12 +49,9 @@ const MAX_N: u32 = 10;
 /// Model families with distinct parameter sets
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
-    /// `gpt-image-1`, `gpt-image-1-mini`, `gpt-image-1.5`
+    /// The GPT Image models (`gpt-image-1.5`, `gpt-image-1-mini`, the GPT
+    /// Image 2 line)
     GptImage,
-    /// `dall-e-3`
-    DallE3,
-    /// `dall-e-2`
-    DallE2,
     /// Any other model, passed through unchanged
     Other,
 }
@@ -56,14 +59,16 @@ pub enum Family {
 impl Family {
     /// The family of a bare model id (no `provider/` prefix)
     pub fn of(model: &str) -> Self {
-        match model {
-            "dall-e-3" => Self::DallE3,
-            "dall-e-2" => Self::DallE2,
-            m if m.starts_with("gpt-image-") => Self::GptImage,
-            _ => Self::Other,
+        if model.starts_with("gpt-image-") {
+            Self::GptImage
+        } else {
+            Self::Other
         }
     }
 }
+
+/// The only model documented to take `input_fidelity` beyond its default
+const FIDELITY_MODEL: &str = "gpt-image-1.5";
 
 /// A generation request translated for its model
 #[derive(Debug, Clone)]
@@ -124,14 +129,6 @@ pub fn prepare(request: &ImageRequest) -> Result<Prepared> {
     let mut wire = request.clone();
     let url_from_b64 = match Family::of(model) {
         Family::GptImage => gpt_image(request, &mut wire, model)?,
-        Family::DallE3 => {
-            dall_e_3(request, &mut wire, model)?;
-            None
-        }
-        Family::DallE2 => {
-            dall_e_2(request, &mut wire, model)?;
-            None
-        }
         Family::Other => None,
     };
 
@@ -229,78 +226,12 @@ fn gpt_image_output(
     Ok(())
 }
 
-/// DALL-E 3 parameters
-fn dall_e_3(request: &ImageRequest, wire: &mut ImageRequest, model: &str) -> Result<()> {
-    const SIZES: [&str; 3] = ["1024x1024", "1792x1024", "1024x1792"];
-    const QUALITIES: [&str; 2] = ["standard", "hd"];
-    const STYLES: [&str; 2] = ["vivid", "natural"];
-
-    check_n(request.n, 1, model)?;
-    wire.size = match request.size.as_deref() {
-        None | Some("auto") => None,
-        Some("1536x1024") => Some("1792x1024".to_owned()),
-        Some("1024x1536") => Some("1024x1792".to_owned()),
-        Some(size) if SIZES.contains(&size) => Some(size.to_owned()),
-        Some(size) => return Err(refuse("size", size, model, &SIZES)),
-    };
-    wire.quality = match request.quality.as_deref() {
-        None | Some("auto") => None,
-        Some("low" | "medium") => Some("standard".to_owned()),
-        Some("high") => Some("hd".to_owned()),
-        Some(quality) if QUALITIES.contains(&quality) => Some(quality.to_owned()),
-        Some(quality) => return Err(refuse("quality", quality, model, &QUALITIES)),
-    };
-    check_choice(
-        "response_format",
-        request.response_format.as_deref(),
-        model,
-        &["url", "b64_json"],
-    )?;
-    check_choice("style", request.style.as_deref(), model, &STYLES)?;
-    reject_gpt_image_fields(request, model)?;
-    Ok(())
-}
-
-/// DALL-E 2 parameters
-fn dall_e_2(request: &ImageRequest, wire: &mut ImageRequest, model: &str) -> Result<()> {
-    const SIZES: [&str; 3] = ["256x256", "512x512", "1024x1024"];
-
-    check_n(request.n, MAX_N, model)?;
-    wire.size = match request.size.as_deref() {
-        None | Some("auto") => None,
-        Some(size) if SIZES.contains(&size) => Some(size.to_owned()),
-        Some(size) => return Err(refuse("size", size, model, &SIZES)),
-    };
-    // DALL-E 2 has one quality, so a quality choice is not sent
-    wire.quality = match request.quality.as_deref() {
-        None | Some("auto" | "standard") => None,
-        Some(quality) => return Err(refuse("quality", quality, model, &["standard"])),
-    };
-    check_choice(
-        "response_format",
-        request.response_format.as_deref(),
-        model,
-        &["url", "b64_json"],
-    )?;
-    reject_field("style", request.style.as_ref(), model)?;
-    reject_gpt_image_fields(request, model)?;
-    Ok(())
-}
-
 /// Check an optional field against its accepted values
 fn check_choice(field: &str, value: Option<&str>, model: &str, accepted: &[&str]) -> Result<()> {
     match value {
         Some(value) if !accepted.contains(&value) => Err(refuse(field, value, model, accepted)),
         _ => Ok(()),
     }
-}
-
-/// Refuse the parameters only GPT Image models take
-fn reject_gpt_image_fields(request: &ImageRequest, model: &str) -> Result<()> {
-    reject_field("background", request.background.as_ref(), model)?;
-    reject_field("output_format", request.output_format.as_ref(), model)?;
-    reject_field("output_compression", request.output_compression.as_ref(), model)?;
-    reject_field("moderation", request.moderation.as_ref(), model)
 }
 
 /// Give a response the shape its caller asked for: a base64 image as a
@@ -348,8 +279,8 @@ fn set_form_text(request: &mut ImageEditRequest, name: &str, value: Option<&str>
 ///
 /// # Errors
 ///
-/// Returns `InvalidRequest` for a model that cannot edit images, or a value
-/// the model does not accept and that has no equivalent it does
+/// Returns `InvalidRequest` for a value the model does not accept and that
+/// has no equivalent it does
 pub fn prepare_edit(request: &mut ImageEditRequest) -> Result<Option<&'static str>> {
     let model = bare(&request.model).to_owned();
     let model = model.as_str();
@@ -359,7 +290,7 @@ pub fn prepare_edit(request: &mut ImageEditRequest) -> Result<Option<&'static st
     let (output_compression, moderation, input_fidelity) =
         (text("output_compression"), text("moderation"), text("input_fidelity"));
 
-    let mut url_from_b64 = None;
+    let url_from_b64;
     let (size, quality, response_format, input_fidelity) = match Family::of(model) {
         Family::GptImage => {
             let size = gpt_image_size(size.as_deref(), model)?;
@@ -376,45 +307,10 @@ pub fn prepare_edit(request: &mut ImageEditRequest) -> Result<Option<&'static st
                 })
                 .transpose()?;
             gpt_image_output(background.as_deref(), output_format.as_deref(), compression, model)?;
-            // `gpt-image-1-mini` takes only `low` fidelity, its default
-            let input_fidelity = input_fidelity.filter(|_| model != "gpt-image-1-mini");
+            // Sent only where documented (see the module docs)
+            let input_fidelity = input_fidelity.filter(|_| model == FIDELITY_MODEL);
             (size, quality, None, input_fidelity)
         }
-        Family::DallE2 => {
-            const SIZES: [&str; 3] = ["256x256", "512x512", "1024x1024"];
-
-            if request.image_count != 1 {
-                return Err(invalid(format!("{model} edits exactly one image")));
-            }
-            let size = match size.as_deref() {
-                None | Some("auto") => None,
-                Some(size) if SIZES.contains(&size) => Some(size.to_owned()),
-                Some(size) => return Err(refuse("size", size, model, &SIZES)),
-            };
-            // DALL-E 2 has one quality, so a quality choice is not sent
-            match quality.as_deref() {
-                None | Some("auto" | "standard") => {}
-                Some(quality) => return Err(refuse("quality", quality, model, &["standard"])),
-            }
-            check_choice(
-                "response_format",
-                response_format.as_deref(),
-                model,
-                &["url", "b64_json"],
-            )?;
-            for (field, value) in [
-                ("style", &style),
-                ("background", &background),
-                ("output_format", &output_format),
-                ("output_compression", &output_compression),
-                ("moderation", &moderation),
-                ("input_fidelity", &input_fidelity),
-            ] {
-                reject_field(field, value.as_ref(), model)?;
-            }
-            (size, None, response_format, None)
-        }
-        Family::DallE3 => return Err(invalid(format!("{model} does not support image edits"))),
         Family::Other => return Ok(None),
     };
 
@@ -491,40 +387,6 @@ mod tests {
         assert!(
             refused(serde_json::json!({ "model": "gpt-image-1", "prompt": "p", "output_compression": 50 }))
                 .contains("jpeg")
-        );
-    }
-
-    #[test]
-    fn dall_e_3_maps_gpt_image_values_and_keeps_its_own() {
-        assert_eq!(
-            wire(serde_json::json!({
-                "model": "dall-e-3", "prompt": "p", "size": "1024x1536", "quality": "high",
-                "response_format": "b64_json", "style": "natural"
-            })),
-            serde_json::json!({
-                "model": "dall-e-3", "prompt": "p", "n": 1, "size": "1024x1792", "quality": "hd",
-                "response_format": "b64_json", "style": "natural"
-            })
-        );
-    }
-
-    #[test]
-    fn dall_e_3_refuses_more_than_one_image_and_gpt_image_parameters() {
-        assert!(refused(serde_json::json!({ "model": "dall-e-3", "prompt": "p", "n": 2 })).contains("one image"));
-        assert!(
-            refused(serde_json::json!({ "model": "dall-e-3", "prompt": "p", "background": "transparent" }))
-                .contains("background")
-        );
-    }
-
-    #[test]
-    fn dall_e_2_sends_no_quality_and_checks_its_sizes() {
-        assert_eq!(
-            wire(serde_json::json!({ "model": "dall-e-2", "prompt": "p", "size": "256x256", "quality": "standard" })),
-            serde_json::json!({ "model": "dall-e-2", "prompt": "p", "n": 1, "size": "256x256" })
-        );
-        assert!(
-            refused(serde_json::json!({ "model": "dall-e-2", "prompt": "p", "size": "1792x1024" })).contains("size")
         );
     }
 
@@ -641,32 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dall_e_2_edit_sends_no_quality_and_takes_one_image() {
-        let mut request = edit(
-            &[
-                ("model", "dall-e-2"),
-                ("prompt", "p"),
-                ("quality", "standard"),
-                ("size", "256x256"),
-            ],
-            1,
-        );
-        assert_eq!(prepare_edit(&mut request).unwrap(), None);
-        assert_eq!(
-            texts(&request),
-            pairs(&[("model", "dall-e-2"), ("prompt", "p"), ("size", "256x256")])
-        );
-
-        let mut two = edit(&[("model", "dall-e-2"), ("prompt", "p")], 2);
-        assert!(prepare_edit(&mut two).is_err());
-        let mut fidelity = edit(&[("model", "dall-e-2"), ("prompt", "p"), ("input_fidelity", "high")], 1);
-        assert!(prepare_edit(&mut fidelity).is_err());
-    }
-
-    #[test]
-    fn dall_e_3_cannot_edit_and_an_unknown_model_is_passed_through() {
-        assert!(prepare_edit(&mut edit(&[("model", "dall-e-3"), ("prompt", "p")], 1)).is_err());
-
+    fn an_unknown_edit_model_is_passed_through() {
         let fields = [("model", "other/m"), ("prompt", "p"), ("size", "9x9"), ("quality", "q")];
         let mut request = edit(&fields, 1);
         assert_eq!(prepare_edit(&mut request).unwrap(), None);
@@ -710,5 +547,38 @@ mod tests {
             pairs(&[("model", "gpt-image-1.5"), ("prompt", "p"), ("input_fidelity", "high")])
         );
         assert_eq!(full.input_fidelity.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn the_gpt_image_2_line_is_never_sent_input_fidelity_and_refuses_unpriced_options() {
+        let mut flare = edit(
+            &[
+                ("model", "openai/gpt-image-2.6-flare"),
+                ("prompt", "p"),
+                ("input_fidelity", "high"),
+            ],
+            1,
+        );
+        prepare_edit(&mut flare).unwrap();
+        assert_eq!(
+            texts(&flare),
+            pairs(&[("model", "openai/gpt-image-2.6-flare"), ("prompt", "p")])
+        );
+
+        // Custom sizes and the xhigh and max qualities have no published price
+        assert!(
+            refused(serde_json::json!({ "model": "gpt-image-2.6-sunburst", "prompt": "p", "quality": "xhigh" }))
+                .contains("quality")
+        );
+        assert!(
+            refused(serde_json::json!({ "model": "gpt-image-2.6-flare", "prompt": "p", "size": "1280x720" }))
+                .contains("size")
+        );
+        assert_eq!(
+            wire(
+                serde_json::json!({ "model": "gpt-image-2.6-flare", "prompt": "p", "quality": "low", "size": "1024x1024" })
+            ),
+            serde_json::json!({ "model": "gpt-image-2.6-flare", "prompt": "p", "n": 1, "quality": "low", "size": "1024x1024" })
+        );
     }
 }

@@ -3,6 +3,7 @@ mod context;
 mod cost;
 mod error;
 mod headers;
+pub mod lifecycle;
 mod margin;
 mod usage_report;
 

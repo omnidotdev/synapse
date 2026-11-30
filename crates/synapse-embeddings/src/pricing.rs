@@ -9,6 +9,14 @@
 /// Tokens in one million
 const PER_MTOK: f64 = 1_000_000.0;
 
+/// Every billable `OpenAI` model here, for checks against provider shutdowns
+#[cfg(test)]
+pub const PRICED_MODELS: &[&str] = &[
+    "text-embedding-3-small",
+    "text-embedding-3-large",
+    "text-embedding-ada-002",
+];
+
 /// Upstream price per million input tokens for a bare model id (no
 /// `provider/` prefix) served by `vendor`, if it is billable
 pub fn embedding_price_per_mtok(vendor: &str, model: &str) -> Option<f64> {
@@ -55,5 +63,21 @@ mod tests {
     fn cost_scales_with_tokens() {
         assert!(close(embedding_usd(0.13, 1_000_000), 0.13));
         assert!(close(embedding_usd(0.02, 500), 0.000_01));
+    }
+
+    #[test]
+    fn no_priced_model_is_retired() {
+        for model in PRICED_MODELS {
+            assert!(
+                embedding_price_per_mtok("openai", model).is_some(),
+                "{model} is listed but unpriced"
+            );
+            let past = synapse_core::lifecycle::shut_down_before_today(model);
+            assert!(
+                past.is_none(),
+                "{model} was retired on {:?}; remove its price",
+                past.map(|s| s.date)
+            );
+        }
     }
 }

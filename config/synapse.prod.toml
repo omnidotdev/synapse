@@ -105,21 +105,9 @@ tool_calling = true
 vision = true
 long_context = true
 
-# Deprecated upstream (retires 2026-11-30): priced only so direct keys keep
-# working until then; never a failover, routing, or product-policy target
-[[llm.routing.models]]
-provider = "anthropic"
-model = "claude-sonnet-4-5-20250929"
-display_name = "Claude Sonnet 4.5"
-input_per_mtok = 3.00
-output_per_mtok = 15.00
-quality = 0.93
-context_window = 200000
-[llm.routing.models.capabilities]
-tool_calling = true
-vision = true
-long_context = true
-
+# A model its provider retires is removed here, and requests for it are
+# refused with its replacement (crates/synapse-core/src/lifecycle.rs lists
+# every shutdown, and a test keeps retired models out of this file)
 [[llm.routing.models]]
 provider = "anthropic"
 model = "claude-sonnet-4-6"
@@ -227,17 +215,6 @@ context_window = 1000000
 tool_calling = true
 vision = true
 long_context = true
-
-[[llm.routing.models]]
-provider = "openai"
-model = "o3-mini"
-display_name = "o3-mini"
-input_per_mtok = 1.10
-output_per_mtok = 4.40
-quality = 0.87
-context_window = 128000
-[llm.routing.models.capabilities]
-tool_calling = true
 
 # ------------------------------------
 # Failover

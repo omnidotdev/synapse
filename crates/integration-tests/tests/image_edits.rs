@@ -336,7 +336,7 @@ async fn managed_edit_for_an_unpriced_model_is_refused_before_the_provider() {
         .await;
     let server = billed_server(&mock, &api, &aether).await;
 
-    let resp = send_edit(&server, edit_form("mock/dall-e-2")).await;
+    let resp = send_edit(&server, edit_form("mock/gpt-image-9")).await;
 
     assert_eq!(resp.status(), 400);
     assert!(mock.image_edits().is_empty());
@@ -433,32 +433,6 @@ async fn a_gpt_image_edit_is_translated_like_a_generation() {
 }
 
 #[tokio::test]
-async fn a_dall_e_2_edit_is_sent_no_quality() {
-    let mock = MockLlm::start().await.unwrap();
-    let server = unbilled_server(&mock).await;
-
-    let form = Form::new()
-        .text("model", "mock/dall-e-2")
-        .text("prompt", "make it blue")
-        .part("image", image(b"square", "sq.png"))
-        .text("quality", "standard")
-        .text("size", "256x256")
-        .text("response_format", "b64_json");
-    let resp = send_edit(&server, form).await;
-
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        upstream_text(&mock),
-        pairs(&[
-            ("model", "dall-e-2"),
-            ("prompt", "make it blue"),
-            ("size", "256x256"),
-            ("response_format", "b64_json"),
-        ])
-    );
-}
-
-#[tokio::test]
 async fn an_unsupported_edit_value_is_a_400_before_any_hold_or_provider_call() {
     let mock = MockLlm::start().await.unwrap();
     let api = mock_api(creator_key("managed", serde_json::json!([]))).await;
@@ -474,8 +448,8 @@ async fn an_unsupported_edit_value_is_a_400_before_any_hold_or_provider_call() {
     for (model, field, value) in [
         ("mock/gpt-image-1-mini", "size", "256x256"),
         ("mock/gpt-image-1-mini", "style", "vivid"),
-        ("mock/gpt-image-1", "quality", "ultra"),
-        ("mock/dall-e-3", "size", "1024x1024"),
+        ("mock/gpt-image-1.5", "quality", "ultra"),
+        ("mock/gpt-image-2.6-flare", "quality", "xhigh"),
     ] {
         let form = Form::new()
             .text("model", model.to_owned())

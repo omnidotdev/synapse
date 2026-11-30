@@ -621,17 +621,6 @@ fn accepted_image_params(model: &str) -> &'static [&'static str] {
             "output_compression",
             "moderation",
         ],
-        "dall-e-3" => &[
-            "prompt",
-            "model",
-            "n",
-            "user",
-            "size",
-            "quality",
-            "response_format",
-            "style",
-        ],
-        "dall-e-2" => &["prompt", "model", "n", "user", "size", "response_format"],
         _ => &COMMON,
     }
 }
@@ -684,27 +673,12 @@ pub const MOCK_EDIT_USAGE: (u64, u64, u64) = (10_000, 50, 1056);
 /// Edit fields each model family accepts, as `OpenAI` documents them; the
 /// mock refuses any other with a 400, like the real API
 ///
-/// `gpt-image-1-mini` supports only `low` input fidelity (its default), so
-/// the field is refused there; `partial_images` needs a stream, which the
-/// gateway never requests
+/// Only `gpt-image-1.5` is documented to take `input_fidelity`, so the field
+/// is refused on every other model; `partial_images` needs a stream, which
+/// the gateway never requests
 fn accepted_edit_params(model: &str) -> &'static [&'static str] {
     match model {
-        "gpt-image-1-mini" => &[
-            "model",
-            "prompt",
-            "image",
-            "image[]",
-            "mask",
-            "n",
-            "user",
-            "size",
-            "quality",
-            "background",
-            "output_format",
-            "output_compression",
-            "moderation",
-        ],
-        m if m.starts_with("gpt-image-") => &[
+        "gpt-image-1.5" => &[
             "model",
             "prompt",
             "image",
@@ -720,15 +694,20 @@ fn accepted_edit_params(model: &str) -> &'static [&'static str] {
             "moderation",
             "input_fidelity",
         ],
-        "dall-e-2" => &[
+        m if m.starts_with("gpt-image-") => &[
             "model",
             "prompt",
             "image",
+            "image[]",
             "mask",
             "n",
             "user",
             "size",
-            "response_format",
+            "quality",
+            "background",
+            "output_format",
+            "output_compression",
+            "moderation",
         ],
         _ => &[
             "model",

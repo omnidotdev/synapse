@@ -37,6 +37,10 @@ const CHARS_PER_TOKEN: f64 = 4.0;
 const GPT_4O_MINI_TTS_PER_MCHAR: f64 = GPT_4O_MINI_TTS_TEXT_PER_MTOK / CHARS_PER_TOKEN
     + AUDIO_TOKENS_PER_MINUTE / CHARS_PER_MINUTE * GPT_4O_MINI_TTS_AUDIO_PER_MTOK;
 
+/// Every billable `OpenAI` model here, for checks against provider shutdowns
+#[cfg(test)]
+pub const PRICED_MODELS: &[&str] = &["tts-1", "tts-1-hd", "gpt-4o-mini-tts"];
+
 /// Upstream price per million input characters for a bare model id (no
 /// `provider/` prefix) served by `vendor`, if it is billable
 pub fn speech_price_per_mchar(vendor: &str, model: &str) -> Option<f64> {
@@ -94,5 +98,21 @@ mod tests {
     fn cost_scales_with_characters() {
         assert!(close(speech_usd(15.0, 1_000_000), 15.0));
         assert!(close(speech_usd(30.0, 1000), 0.03));
+    }
+
+    #[test]
+    fn no_priced_model_is_retired() {
+        for model in PRICED_MODELS {
+            assert!(
+                speech_price_per_mchar("openai", model).is_some(),
+                "{model} is listed but unpriced"
+            );
+            let past = synapse_core::lifecycle::shut_down_before_today(model);
+            assert!(
+                past.is_none(),
+                "{model} was retired on {:?}; remove its price",
+                past.map(|s| s.date)
+            );
+        }
     }
 }
