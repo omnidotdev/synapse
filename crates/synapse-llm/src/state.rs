@@ -204,7 +204,7 @@ impl LlmState {
         let (served, mut response) = match outcome {
             Ok(served) => served,
             Err(e) => {
-                settle_unserved(held);
+                settle_unserved(&context, held);
                 return Err(e);
             }
         };
@@ -304,9 +304,12 @@ impl LlmState {
 
     /// What a served attempt cost the caller, for reporting on its usage
     ///
-    /// `None` when the request is not billed (no billing identity), or its
-    /// model cannot be priced. A BYOK request costs the caller nothing here:
-    /// they pay their provider directly
+    /// Priced on the model that served it. A managed attempt served by a
+    /// model with no price of its own is priced from its usage on the model
+    /// its reservation was priced on, so it is charged what it used rather
+    /// than the whole reserved estimate. `None` when the request is not
+    /// billed (no billing identity), or nothing can price it. A BYOK request
+    /// costs the caller nothing here: they pay their provider directly
     #[cfg_attr(not(feature = "billing"), allow(clippy::unused_self))]
     fn request_cost(
         &self,
@@ -317,14 +320,30 @@ impl LlmState {
     ) -> Option<RequestCost> {
         #[cfg(feature = "billing")]
         {
-            attempt_cost(
-                &self.inner.model_registry,
-                &self.inner.margins,
-                context,
-                provider_name,
-                model_id,
-                usage,
-            )
+            let priced = |provider_name: &str, model_id: &str| {
+                attempt_cost(
+                    &self.inner.model_registry,
+                    &self.inner.margins,
+                    context,
+                    provider_name,
+                    model_id,
+                    usage,
+                )
+            };
+            priced(provider_name, model_id).or_else(|| {
+                let tab = context.parts.extensions.get::<crate::tab::SpendTab>()?;
+                let (basis_provider, basis_model) = tab.basis()?;
+                if (basis_provider, basis_model) == (provider_name, model_id) {
+                    return None;
+                }
+                tracing::warn!(
+                    provider = %provider_name,
+                    model = %model_id,
+                    basis = %format!("{basis_provider}/{basis_model}"),
+                    "served model has no price, charging its usage at the reserved model's price"
+                );
+                priced(basis_provider, basis_model)
+            })
         }
 
         #[cfg(not(feature = "billing"))]
@@ -469,10 +488,17 @@ impl LlmState {
         let (served, stream) = match outcome {
             Ok(served) => served,
             Err(e) => {
-                settle_unserved(held);
+                settle_unserved(&context, held);
                 return Err(e);
             }
         };
+
+        // The stream's charge is named up front, in its response headers:
+        // its hold is settled under this key when the stream ends
+        #[cfg(feature = "billing")]
+        if let Some(charge_id) = held.as_ref().and_then(|(reservation, _)| reservation.charge_id()) {
+            crate::charge::record_charge(&context.parts.extensions, charge_id);
+        }
 
         // Report what the request cost on the stream's final usage
         let stream = self.with_reported_cost(stream, &context, &served, prior_cost);
@@ -510,17 +536,6 @@ impl LlmState {
                         &inner.margins,
                     );
                 }
-
-                // Settle the reservation at everything the request billed,
-                // this stream's usage included
-                if let Some((reservation, tab)) = held {
-                    tab.add(
-                        this.request_cost(&ctx, &served.provider, &served.model, &usage)
-                            .map(|cost| cost.cost_usd),
-                    );
-                    let amount = tab.amount(reservation.estimated_usd());
-                    reservation.settle_in_background(amount, format!("{}/{}", served.provider, served.model));
-                }
             }
 
             // Report usage to synapse-api for dashboard charts and reconciliation
@@ -528,6 +543,25 @@ impl LlmState {
                 &ctx.parts.extensions,
                 this.served_usage(&ctx, &served.provider, &served.model, &usage),
             );
+
+            // Settle the reservation at everything the request billed, this
+            // stream's usage included. The stream waits on it (bounded)
+            // before its terminal event, so the debit its charge id names
+            // exists once the client sees the stream end; a settlement that
+            // fails is retried in the background under the same key
+            #[cfg(feature = "billing")]
+            if let Some((reservation, tab)) = held {
+                tab.add(
+                    this.request_cost(&ctx, &served.provider, &served.model, &usage)
+                        .map(|cost| cost.cost_usd),
+                );
+                let amount = tab.amount(reservation.estimated_usd());
+                let description = format!("{}/{}", served.provider, served.model);
+                return Box::pin(async move {
+                    reservation.settle(amount, &description).await;
+                });
+            }
+            Box::pin(async {})
         })
     }
 
@@ -1420,10 +1454,13 @@ impl LlmState {
                 }
                 // Stream ended
                 Ok(None) => break,
-                // Stream error, propagate. The provider was paid for what it
-                // produced before failing, so that is billed first
+                // Stream error, propagate. Nothing buffered reached the
+                // client, so only usage the provider reported is billed
                 Ok(Some(Err(e))) => {
-                    self.record_served_usage(context, &initial.provider, &initial.model, &tally.billable());
+                    let usage = tally.billable_after_failure(false);
+                    if usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
+                        self.record_served_usage(context, &initial.provider, &initial.model, &usage);
+                    }
                     return Err(e);
                 }
                 // Stream event
@@ -1910,7 +1947,7 @@ impl LlmState {
         context: &RequestContext,
         stages: &[Vec<(String, String)>],
         request: &CompletionRequest,
-    ) -> Result<Option<f64>, LlmError> {
+    ) -> Result<Option<(f64, Served)>, LlmError> {
         let Some(identity) = context.billing_identity.as_ref() else {
             return Ok(None);
         };
@@ -1948,11 +1985,19 @@ impl LlmState {
         else {
             return Ok(None);
         };
+        // The first attempt is reserved at its most expensive candidate,
+        // which is what an attempt its own model cannot price is charged at
         let primary = cost(provider_name, model_id)?;
-        let first_attempt = alternatives
+        let (first_attempt, basis) = alternatives
             .iter()
-            .filter_map(|(provider_name, model_id)| cost(provider_name, model_id).ok())
-            .fold(primary, f64::max);
+            .filter_map(|(provider_name, model_id)| {
+                cost(provider_name, model_id)
+                    .ok()
+                    .map(|cost| (cost, (provider_name, model_id)))
+            })
+            .fold((primary, (provider_name, model_id)), |best, next| {
+                if next.0 > best.0 { next } else { best }
+            });
 
         // Each later attempt (a cascade escalation) is billed on top of the
         // first, at the most expensive model that may serve it
@@ -1967,7 +2012,7 @@ impl LlmState {
             })
             .sum();
 
-        Ok(Some(first_attempt + later_attempts))
+        Ok(Some((first_attempt + later_attempts, Served::new(basis.0, basis.1))))
     }
 
     /// Hold a card-verified free account to its product's free model
@@ -2036,14 +2081,14 @@ impl LlmState {
         stages: &[Vec<(String, String)>],
         request: &CompletionRequest,
     ) -> Result<Held, LlmError> {
-        let Some(cost) = self.estimate_request_cost(context, stages, request)? else {
+        let Some((cost, basis)) = self.estimate_request_cost(context, stages, request)? else {
             return Ok(None);
         };
         let on_free_model = self.served_only_by_free_model(context, stages);
         let Some(reservation) = self.reserve_spend(context, cost, on_free_model).await? else {
             return Ok(None);
         };
-        let tab = crate::tab::SpendTab::default();
+        let tab = crate::tab::SpendTab::priced_on(&basis.provider, &basis.model);
         context.parts.extensions.insert(tab.clone());
         Ok(Some((reservation, tab)))
     }
@@ -2104,23 +2149,30 @@ impl LlmState {
             return;
         };
         let amount = tab.amount(reservation.estimated_usd());
-        let key = reservation.key().to_owned();
-        let wallet = reservation.is_wallet();
-        if reservation.settle(amount, &format!("{provider_name}/{model_id}")).await && wallet && amount > 0.0 {
-            crate::charge::record_charge(&context.parts.extensions, &key);
+        if let Some(charge_id) = reservation
+            .settle_charge(amount, &format!("{provider_name}/{model_id}"))
+            .await
+        {
+            crate::charge::record_charge(&context.parts.extensions, &charge_id);
         }
     }
 }
 
-/// Finish a request that failed: an attempt it already billed is charged,
-/// otherwise its reservation is freed uncharged
+/// Finish a request that failed: an attempt it already billed is charged
+/// (and named on the request's charge ledger), otherwise its reservation is
+/// freed uncharged
 #[cfg(feature = "billing")]
-fn settle_unserved(held: Held) {
+fn settle_unserved(context: &RequestContext, held: Held) {
     let Some((reservation, tab)) = held else {
         return;
     };
     if tab.billed() {
         let amount = tab.amount(reservation.estimated_usd());
+        if let Some(charge_id) = reservation.charge_id()
+            && synapse_billing::round_up_to_ledger_precision(amount) > 0.0
+        {
+            crate::charge::record_charge(&context.parts.extensions, charge_id);
+        }
         reservation.settle_in_background(amount, "partly served request".to_owned());
     } else {
         reservation.release();
@@ -2128,7 +2180,7 @@ fn settle_unserved(held: Held) {
 }
 
 #[cfg(not(feature = "billing"))]
-const fn settle_unserved(_held: Held) {}
+const fn settle_unserved(_context: &RequestContext, _held: Held) {}
 
 #[cfg(not(feature = "billing"))]
 impl LlmState {
@@ -2280,5 +2332,51 @@ mod tests {
         assert_eq!(err.status_code(), http::StatusCode::BAD_REQUEST);
         assert!(!err.is_retryable());
         assert!(err.client_message().contains("bring your own"));
+    }
+
+    #[cfg(feature = "billing")]
+    #[tokio::test]
+    async fn an_unpriced_attempt_with_usage_is_charged_its_usage_not_the_estimate() {
+        use crate::spend_tests::{ACTUAL_USD, MODEL, context, llm_state};
+
+        let (provider, aether) = (wiremock::MockServer::start().await, wiremock::MockServer::start().await);
+        let state = llm_state(&provider, &aether).await;
+        let mut ctx = context("facet", "user", "usr_1");
+        let tab = crate::tab::SpendTab::priced_on("mock", MODEL);
+        ctx.parts.extensions.insert(tab.clone());
+        let usage = Usage {
+            prompt_tokens: 1000,
+            completion_tokens: 500,
+            total_tokens: 1500,
+            cost: None,
+        };
+
+        // Served by a model with no price of its own: its reported usage is
+        // priced on the model the hold was priced on, not the $18 estimate
+        state.record_served_usage(&ctx, "mock", "unpriced-model", &usage);
+
+        assert!((tab.amount(18.0) - ACTUAL_USD).abs() < 1e-9, "{}", tab.amount(18.0));
+    }
+
+    #[cfg(feature = "billing")]
+    #[tokio::test]
+    async fn an_attempt_nothing_can_price_is_charged_the_estimate() {
+        use crate::spend_tests::{context, llm_state};
+
+        let (provider, aether) = (wiremock::MockServer::start().await, wiremock::MockServer::start().await);
+        let state = llm_state(&provider, &aether).await;
+        let mut ctx = context("facet", "user", "usr_1");
+        let tab = crate::tab::SpendTab::priced_on("mock", "also-unpriced");
+        ctx.parts.extensions.insert(tab.clone());
+        let usage = Usage {
+            prompt_tokens: 1000,
+            completion_tokens: 500,
+            total_tokens: 1500,
+            cost: None,
+        };
+
+        state.record_served_usage(&ctx, "mock", "unpriced-model", &usage);
+
+        assert!((tab.amount(18.0) - 18.0).abs() < 1e-9);
     }
 }

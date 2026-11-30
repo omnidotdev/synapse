@@ -35,15 +35,21 @@ pub fn endpoint_router() -> Router<Arc<Server>> {
 }
 
 /// Handle speech synthesis requests
+///
+/// The body is binary audio, so the wallet charge is named in the charge id
+/// header only
 async fn synthesize(
     State(server): State<Arc<Server>>,
-    ExtractPayload(context, request): ExtractPayload<types::SpeechRequest>,
+    ExtractPayload(mut context, request): ExtractPayload<types::SpeechRequest>,
 ) -> Result<axum::response::Response> {
     tracing::debug!("TTS speech handler called for model: {}", request.model);
 
+    let charges = synapse_core::ChargeLedger::install(&mut context.parts.extensions);
     let response = server.synthesize(request, &context).await?;
 
     tracing::debug!("Speech synthesis complete");
 
-    Ok(response.into_response())
+    let mut response = response.into_response();
+    charges.write_header(response.headers_mut());
+    Ok(response)
 }

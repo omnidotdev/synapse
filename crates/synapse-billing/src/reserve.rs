@@ -463,6 +463,28 @@ impl Reservation {
         }
     }
 
+    /// The charge id a product reverses this request's wallet debit by (the
+    /// hold key, which its settlement debit is written under), or `None`
+    /// for an allowance product, which debits no wallet
+    #[must_use]
+    pub fn charge_id(&self) -> Option<&str> {
+        self.is_wallet().then(|| self.key())
+    }
+
+    /// Charge the served request's actual cost like [`Self::settle`],
+    /// answering the charge id of the wallet debit it writes
+    ///
+    /// `None` when no debit is written: an allowance product, or a charge
+    /// that rounds to nothing. The id is answered even when the settlement
+    /// did not land inline, since a retried settlement and a hold captured
+    /// on expiry are both written under the same key
+    pub async fn settle_charge(self, actual_usd: f64, description: &str) -> Option<String> {
+        let debits = round_up_to_ledger_precision(actual_usd.max(0.0)) > 0.0;
+        let charge_id = self.charge_id().filter(|_| debits).map(str::to_owned);
+        self.settle(actual_usd, description).await;
+        charge_id
+    }
+
     /// Settle in the background without waiting (a stream's final usage)
     pub fn settle_in_background(mut self, actual_usd: f64, description: String) {
         if let Some(pending) = self.pending.take() {
@@ -637,6 +659,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_settled_charge_is_named_by_its_hold_key() {
+        let server = MockServer::start().await;
+        mount_hold(&server, 200, serde_json::json!({ "status": "held" })).await;
+        Mock::given(method("POST"))
+            .and(path("/credits/beacon/organization/org_1/holds/settle"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "settled" })))
+            .mount(&server)
+            .await;
+
+        let Reserve::Reserved(reservation) = reserve(&client(&server), 0.5).await else {
+            panic!("expected a reservation");
+        };
+        let key = reservation.key().to_owned();
+        assert_eq!(reservation.charge_id(), Some(key.as_str()));
+        assert_eq!(reservation.settle_charge(0.003, "openai/gpt").await, Some(key.clone()));
+
+        // A charge of nothing writes no debit, so it names none
+        let Reserve::Reserved(free) = reserve(&client(&server), 0.5).await else {
+            panic!("expected a reservation");
+        };
+        assert_eq!(free.settle_charge(0.0, "openai/gpt").await, None);
+        assert_eq!(hold_key(&requests_to(&server, "/holds/settle").await[0]), key);
+    }
+
+    #[tokio::test]
     async fn a_failed_settlement_is_retried_with_the_same_key_until_it_lands() {
         let server = MockServer::start().await;
         mount_hold(&server, 200, serde_json::json!({ "status": "held" })).await;
@@ -732,6 +779,8 @@ mod tests {
         };
         let reservation = *reservation;
         assert!(!reservation.is_wallet());
-        assert!(reservation.settle(0.02, "openai/gpt").await);
+        // No wallet debit, so there is no charge to name
+        assert_eq!(reservation.charge_id(), None);
+        assert_eq!(reservation.settle_charge(0.02, "openai/gpt").await, None);
     }
 }

@@ -366,7 +366,8 @@ impl Server {
         });
     }
 
-    /// Settle the reservation at the actual cost of the served request
+    /// Settle the reservation at the actual cost of the served request,
+    /// recording its wallet charge on the request's charge ledger
     #[cfg(feature = "billing")]
     async fn settle_spend(
         &self,
@@ -376,12 +377,17 @@ impl Server {
     ) {
         if let Some(reservation) = held {
             let actual_cost = self.charge(context, billed.vendor, billed.base_cost);
-            reservation
-                .settle(
+            // Named on the request's charge ledger, so the response reports
+            // the wallet debit a product can reverse
+            if let Some(charge_id) = reservation
+                .settle_charge(
                     actual_cost.max(0.0),
                     &format!("{}/{}", billed.provider_name, bare_model(billed.model)),
                 )
-                .await;
+                .await
+            {
+                synapse_core::record_charge(&context.parts.extensions, &charge_id);
+            }
         }
     }
 

@@ -130,6 +130,7 @@ pub fn from_completion_response(resp: llm::CompletionResponse) -> types::ChatRes
         model: resp.model,
         choices,
         usage,
+        charge_ids: Vec::new(),
     }
 }
 
