@@ -262,7 +262,7 @@ impl Server {
             n: request.n,
             input_images,
             high_fidelity: request.input_fidelity.as_deref() == Some("high"),
-            prompt_chars: request.prompt.chars().count(),
+            prompt_bytes: request.prompt.len(),
         });
 
         Ok(Some((price, estimate)))
@@ -271,8 +271,8 @@ impl Server {
     /// Price and upstream cost estimate of a managed generation (`None` when
     /// the request is not managed, so nothing is charged)
     ///
-    /// GPT Image models are estimated from their published per-image table
-    /// and charged from reported token usage
+    /// GPT Image models are held at an upper bound of their published output
+    /// tokens or per-image cost and charged from reported token usage
     ///
     /// # Errors
     ///
@@ -301,7 +301,7 @@ impl Server {
             n: request.n,
             input_images: 0,
             high_fidelity: false,
-            prompt_chars: request.prompt.chars().count(),
+            prompt_bytes: request.prompt.len(),
         });
         Ok(Some((price, estimate)))
     }
@@ -604,9 +604,10 @@ mod spend_tests {
         ctx
     }
 
-    /// One low-quality 1024x1024 `gpt-image-2.6-flare` image: $0.006 output
-    /// plus 3 prompt tokens at $5/M upstream, charged as estimated when the
-    /// provider reports no usage
+    /// One low-quality 1024x1024 `gpt-image-2.6-flare` image: 823 output
+    /// tokens from the calculator plus 5% headroom (865) at $30/M, and the
+    /// 9-byte prompt plus 64 tokens of overhead at $5/M upstream, charged as
+    /// estimated when the provider reports no usage
     fn request() -> ImageRequest {
         serde_json::from_value(serde_json::json!({
             "prompt": "a receipt", "model": "openai/gpt-image-2.6-flare", "quality": "low", "size": "1024x1024"
@@ -618,7 +619,7 @@ mod spend_tests {
     /// rounded up to the ledger like the charge
     fn request_credits() -> f64 {
         synapse_billing::usd_to_credits(synapse_billing::round_up_to_ledger_precision(
-            2.0 * (0.006 + 3.0 * 5.0 / 1_000_000.0),
+            2.0 * 865.0f64.mul_add(30.0, 73.0 * 5.0) / 1_000_000.0,
         ))
     }
 
