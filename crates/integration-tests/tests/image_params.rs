@@ -138,3 +138,30 @@ async fn an_unsupported_value_is_a_clear_400_before_the_provider_is_called() {
     }
     assert!(mock.image_generations().is_empty(), "never sent upstream");
 }
+
+#[tokio::test]
+async fn gpt_image_generation_forwards_its_own_optional_parameters() {
+    let mock = MockLlm::start().await.unwrap();
+    let server = server(&mock).await;
+
+    let (status, body) = generate(
+        &server,
+        serde_json::json!({
+            "model": "mock/gpt-image-1-mini", "prompt": "a fox", "n": 2, "user": "u1",
+            "background": "transparent", "moderation": "low", "output_format": "webp",
+            "output_compression": 70, "partial_images": 2, "stream": false
+        }),
+    )
+    .await;
+
+    assert_eq!(status, 200, "{body}");
+    // `partial_images` and `stream` shape a streamed response, never served
+    assert_eq!(
+        upstream(&mock),
+        serde_json::json!({
+            "model": "gpt-image-1-mini", "prompt": "a fox", "n": 2, "user": "u1",
+            "background": "transparent", "moderation": "low", "output_format": "webp",
+            "output_compression": 70
+        })
+    );
+}
