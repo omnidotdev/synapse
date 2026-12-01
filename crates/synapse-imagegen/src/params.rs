@@ -22,11 +22,9 @@
 //!   edits alike
 //! - `style` and `response_format` are legacy DALL-E parameters, unsupported
 //!   by GPT Image models
-//! - `input_fidelity` is an edit parameter: `high` and `low` on
-//!   `gpt-image-1.5`, while "`gpt-image-1-mini` supports only `low`" (its
-//!   default) and `gpt-image-2` must "omit this parameter"; the later GPT
-//!   Image 2 models document no support, so it is sent to `gpt-image-1.5`
-//!   only
+//! - `input_fidelity` is an edit parameter only the retired `gpt-image-1.5`
+//!   took: `gpt-image-2` must "omit this parameter" and the later GPT Image 2
+//!   models document no support, so it is never sent
 //! - sizes are the three standard GPT Image sizes or `auto`; the custom
 //!   `WIDTHxHEIGHT` sizes and the `xhigh` and `max` qualities of the 2.5 and
 //!   2.6 models have no published price, so they are refused
@@ -49,8 +47,8 @@ const MAX_N: u32 = 10;
 /// Model families with distinct parameter sets
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
-    /// The GPT Image models (`gpt-image-1.5`, `gpt-image-1-mini`, the GPT
-    /// Image 2 line)
+    /// The GPT Image models (the GPT Image 2 line; retired ids are refused
+    /// before this)
     GptImage,
     /// Any other model, passed through unchanged
     Other,
@@ -66,9 +64,6 @@ impl Family {
         }
     }
 }
-
-/// The only model documented to take `input_fidelity` beyond its default
-const FIDELITY_MODEL: &str = "gpt-image-1.5";
 
 /// A generation request translated for its model
 #[derive(Debug, Clone)]
@@ -287,11 +282,10 @@ pub fn prepare_edit(request: &mut ImageEditRequest) -> Result<Option<&'static st
     let text = |name: &str| form_text(request, name);
     let (size, quality, response_format) = (text("size"), text("quality"), text("response_format"));
     let (style, background, output_format) = (text("style"), text("background"), text("output_format"));
-    let (output_compression, moderation, input_fidelity) =
-        (text("output_compression"), text("moderation"), text("input_fidelity"));
+    let (output_compression, moderation) = (text("output_compression"), text("moderation"));
 
     let url_from_b64;
-    let (size, quality, response_format, input_fidelity) = match Family::of(model) {
+    let (size, quality, response_format) = match Family::of(model) {
         Family::GptImage => {
             let size = gpt_image_size(size.as_deref(), model)?;
             let quality = gpt_image_quality(quality.as_deref(), model)?;
@@ -307,9 +301,7 @@ pub fn prepare_edit(request: &mut ImageEditRequest) -> Result<Option<&'static st
                 })
                 .transpose()?;
             gpt_image_output(background.as_deref(), output_format.as_deref(), compression, model)?;
-            // Sent only where documented (see the module docs)
-            let input_fidelity = input_fidelity.filter(|_| model == FIDELITY_MODEL);
-            (size, quality, None, input_fidelity)
+            (size, quality, None)
         }
         Family::Other => return Ok(None),
     };
@@ -317,13 +309,14 @@ pub fn prepare_edit(request: &mut ImageEditRequest) -> Result<Option<&'static st
     set_form_text(request, "size", size.as_deref());
     set_form_text(request, "quality", quality.as_deref());
     set_form_text(request, "response_format", response_format.as_deref());
-    set_form_text(request, "input_fidelity", input_fidelity.as_deref());
+    // No priced model documents it (see the module docs)
+    set_form_text(request, "input_fidelity", None);
     // Shapes only a streamed response, which the gateway never serves
     set_form_text(request, "partial_images", None);
     request.size = size;
     request.quality = quality;
     request.response_format = response_format;
-    request.input_fidelity = input_fidelity;
+    request.input_fidelity = None;
     Ok(url_from_b64)
 }
 
@@ -350,8 +343,8 @@ mod tests {
     #[test]
     fn a_bare_gpt_image_request_sends_only_what_was_asked() {
         assert_eq!(
-            wire(serde_json::json!({ "model": "openai/gpt-image-1-mini", "prompt": "a fox" })),
-            serde_json::json!({ "model": "openai/gpt-image-1-mini", "prompt": "a fox", "n": 1 })
+            wire(serde_json::json!({ "model": "openai/gpt-image-2.6-flare", "prompt": "a fox" })),
+            serde_json::json!({ "model": "openai/gpt-image-2.6-flare", "prompt": "a fox", "n": 1 })
         );
     }
 
@@ -368,7 +361,7 @@ mod tests {
         assert_eq!(prepared.url_from_b64, Some("image/png"));
 
         let b64 = prepare(&request(serde_json::json!({
-            "model": "gpt-image-1.5", "prompt": "p", "quality": "standard", "response_format": "b64_json"
+            "model": "gpt-image-2.6-sunburst", "prompt": "p", "quality": "standard", "response_format": "b64_json"
         })))
         .unwrap();
         assert_eq!(b64.request.quality.as_deref(), Some("medium"));
@@ -454,7 +447,7 @@ mod tests {
     fn a_gpt_image_edit_maps_values_in_place_and_drops_response_format() {
         let mut request = edit(
             &[
-                ("model", "openai/gpt-image-1-mini"),
+                ("model", "openai/gpt-image-2.6-flare"),
                 ("prompt", "p"),
                 ("quality", "hd"),
                 ("size", "1792x1024"),
@@ -470,7 +463,7 @@ mod tests {
         assert_eq!(
             texts(&request),
             pairs(&[
-                ("model", "openai/gpt-image-1-mini"),
+                ("model", "openai/gpt-image-2.6-flare"),
                 ("prompt", "p"),
                 ("quality", "high"),
                 ("size", "1536x1024"),
@@ -511,42 +504,25 @@ mod tests {
     }
 
     #[test]
-    fn gpt_image_1_mini_is_never_sent_input_fidelity_or_partial_images() {
+    fn a_gpt_image_edit_is_never_sent_input_fidelity_or_partial_images() {
         let fields = [
-            ("model", "openai/gpt-image-1-mini"),
+            ("model", "openai/gpt-image-2.6-flare"),
             ("prompt", "p"),
             ("input_fidelity", "high"),
             ("partial_images", "2"),
             ("moderation", "low"),
         ];
-        let mut mini = edit(&fields, 1);
-        prepare_edit(&mut mini).unwrap();
+        let mut flare = edit(&fields, 1);
+        prepare_edit(&mut flare).unwrap();
         assert_eq!(
-            texts(&mini),
+            texts(&flare),
             pairs(&[
-                ("model", "openai/gpt-image-1-mini"),
+                ("model", "openai/gpt-image-2.6-flare"),
                 ("prompt", "p"),
                 ("moderation", "low")
             ])
         );
-        assert_eq!(mini.input_fidelity, None, "priced without the high-fidelity surcharge");
-
-        // `gpt-image-1.5` takes both fidelities
-        let mut full = edit(
-            &[
-                ("model", "gpt-image-1.5"),
-                ("prompt", "p"),
-                ("input_fidelity", "high"),
-                ("partial_images", "1"),
-            ],
-            1,
-        );
-        prepare_edit(&mut full).unwrap();
-        assert_eq!(
-            texts(&full),
-            pairs(&[("model", "gpt-image-1.5"), ("prompt", "p"), ("input_fidelity", "high")])
-        );
-        assert_eq!(full.input_fidelity.as_deref(), Some("high"));
+        assert_eq!(flare.input_fidelity, None);
     }
 
     #[test]

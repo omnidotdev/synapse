@@ -477,9 +477,10 @@ components:
         model:
           type: string
           description: >-
-            Managed requests accept `gpt-image-1.5`, `gpt-image-1`,
-            `gpt-image-1-mini` (charged from reported token usage),
-            `dall-e-3`, and `dall-e-2` (charged per image)
+            Managed requests accept `gpt-image-2`, `gpt-image-2.5-sunburst`,
+            `gpt-image-2.5-flare`, `gpt-image-2.6-sunburst`, and
+            `gpt-image-2.6-flare`, charged from reported token usage. A
+            retired model is refused with a 400 naming its replacement
         n:
           type: integer
           default: 1
@@ -552,8 +553,8 @@ components:
         model:
           type: string
           description: >-
-            Provider-prefixed model id (e.g. `openai/gpt-image-1.5`). Managed
-            requests accept `gpt-image-1.5`, `gpt-image-1`, and `gpt-image-1-mini`
+            Provider-prefixed model id (e.g. `openai/gpt-image-2.6-sunburst`).
+            Managed requests accept the same models as image generation
         prompt:
           type: string
         "image[]":

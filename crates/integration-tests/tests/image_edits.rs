@@ -148,7 +148,7 @@ async fn edit_forwards_every_part_intact() {
         .build();
     let server = TestServer::start(config).await.unwrap();
 
-    let resp = send_edit(&server, edit_form("mock/gpt-image-1.5")).await;
+    let resp = send_edit(&server, edit_form("mock/gpt-image-2.6-sunburst")).await;
 
     assert_eq!(resp.status(), 200);
     let json: serde_json::Value = resp.json().await.unwrap();
@@ -159,11 +159,11 @@ async fn edit_forwards_every_part_intact() {
     assert_eq!(edits.len(), 1);
     assert_eq!(edits[0].authorization.as_deref(), Some("Bearer test-key"));
     // Same parts in the same order, with only the provider prefix dropped
-    // from the model id
+    // from the model id and `input_fidelity`, which no priced model takes
     assert_eq!(
         edits[0].parts,
         vec![
-            text_part("model", "gpt-image-1.5"),
+            text_part("model", "gpt-image-2.6-sunburst"),
             text_part("prompt", "a sticker of a fox in the reference style"),
             file_part("image[]", b"ref-one", "og.png"),
             file_part("image[]", b"ref-two", "two.png"),
@@ -173,7 +173,6 @@ async fn edit_forwards_every_part_intact() {
             text_part("quality", "medium"),
             text_part("size", "1024x1024"),
             text_part("n", "1"),
-            text_part("input_fidelity", "high"),
             text_part("background", "transparent"),
         ]
     );
@@ -189,7 +188,7 @@ async fn edit_accepts_reference_images_above_the_default_body_limit() {
 
     let large = vec![7_u8; 3 << 20];
     let form = Form::new()
-        .text("model", "mock/gpt-image-1.5")
+        .text("model", "mock/gpt-image-2.6-sunburst")
         .text("prompt", "a sticker")
         .part("image[]", image(&large, "one.png"))
         .part("image[]", image(&large, "two.png"));
@@ -211,7 +210,7 @@ async fn edit_without_images_is_rejected_before_the_provider() {
     let server = TestServer::start(config).await.unwrap();
 
     let form = Form::new()
-        .text("model", "mock/gpt-image-1.5")
+        .text("model", "mock/gpt-image-2.6-sunburst")
         .text("prompt", "a sticker");
     let resp = send_edit(&server, form).await;
 
@@ -220,7 +219,7 @@ async fn edit_without_images_is_rejected_before_the_provider() {
 }
 
 // The mock reports 10,000 image and 50 text input tokens and 1,056 output
-// tokens: $0.08 + $0.00025 + $0.033792 = $0.114042 upstream, $0.228084 at the
+// tokens: $0.08 + $0.00025 + $0.03168 = $0.11193 upstream, $0.22386 at the
 // 2.0 product margin, deducted rounded up to the ledger's 4 places
 #[tokio::test]
 async fn managed_edit_is_credit_checked_then_charged_from_reported_usage() {
@@ -238,9 +237,9 @@ async fn managed_edit_is_credit_checked_then_charged_from_reported_usage() {
     Mock::given(method("POST"))
         .and(path(CREDITS_DEDUCT))
         .and(body_partial_json(serde_json::json!({
-            "amount": 0.2281,
+            "amount": 0.2239,
             "referenceType": "image_edit",
-            "description": "mock/gpt-image-1.5"
+            "description": "mock/gpt-image-2.6-sunburst"
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "success": true })))
         .expect(1)
@@ -248,7 +247,7 @@ async fn managed_edit_is_credit_checked_then_charged_from_reported_usage() {
         .await;
     let server = billed_server(&mock, &api, &aether).await;
 
-    let resp = send_edit(&server, edit_form("mock/gpt-image-1.5")).await;
+    let resp = send_edit(&server, edit_form("mock/gpt-image-2.6-sunburst")).await;
 
     assert_eq!(resp.status(), 200);
     assert_eq!(mock.image_edits().len(), 1);
@@ -279,7 +278,7 @@ async fn out_of_credits_edit_is_refused_with_402_before_the_provider() {
         .await;
     let server = billed_server(&mock, &api, &aether).await;
 
-    let resp = send_edit(&server, edit_form("mock/gpt-image-1.5")).await;
+    let resp = send_edit(&server, edit_form("mock/gpt-image-2.6-sunburst")).await;
 
     assert_eq!(resp.status(), 402);
     let json: serde_json::Value = resp.json().await.unwrap();
@@ -312,7 +311,7 @@ async fn a_free_account_is_refused_with_payment_required_before_the_provider() {
     .await;
     let server = billed_server(&mock, &api, &aether).await;
 
-    let resp = send_edit(&server, edit_form("mock/gpt-image-1.5")).await;
+    let resp = send_edit(&server, edit_form("mock/gpt-image-2.6-sunburst")).await;
 
     assert_eq!(resp.status(), 402);
     let json: serde_json::Value = resp.json().await.unwrap();
@@ -360,7 +359,7 @@ async fn byok_edit_uses_the_callers_key_and_is_never_charged() {
         .await;
     let server = billed_server(&mock, &api, &aether).await;
 
-    let resp = send_edit(&server, edit_form("mock/gpt-image-1.5")).await;
+    let resp = send_edit(&server, edit_form("mock/gpt-image-2.6-sunburst")).await;
 
     assert_eq!(resp.status(), 200);
     let edits = mock.image_edits();
@@ -375,7 +374,7 @@ async fn byok_edit_without_a_provider_key_is_refused_not_served_on_the_gateway_k
     let aether = mock_aether().await;
     let server = billed_server(&mock, &api, &aether).await;
 
-    let resp = send_edit(&server, edit_form("mock/gpt-image-1.5")).await;
+    let resp = send_edit(&server, edit_form("mock/gpt-image-2.6-sunburst")).await;
 
     assert_eq!(resp.status(), 400);
     assert!(mock.image_edits().is_empty());
@@ -410,7 +409,7 @@ async fn a_gpt_image_edit_is_translated_like_a_generation() {
     let server = unbilled_server(&mock).await;
 
     let form = Form::new()
-        .text("model", "mock/gpt-image-1-mini")
+        .text("model", "mock/gpt-image-2.6-flare")
         .text("prompt", "make it blue")
         .part("image[]", image(b"ref-one", "og.png"))
         .text("quality", "hd")
@@ -422,7 +421,7 @@ async fn a_gpt_image_edit_is_translated_like_a_generation() {
     assert_eq!(
         upstream_text(&mock),
         pairs(&[
-            ("model", "gpt-image-1-mini"),
+            ("model", "gpt-image-2.6-flare"),
             ("prompt", "make it blue"),
             ("quality", "high"),
             ("size", "1024x1536"),
@@ -446,9 +445,9 @@ async fn an_unsupported_edit_value_is_a_400_before_any_hold_or_provider_call() {
     let server = billed_server(&mock, &api, &aether).await;
 
     for (model, field, value) in [
-        ("mock/gpt-image-1-mini", "size", "256x256"),
-        ("mock/gpt-image-1-mini", "style", "vivid"),
-        ("mock/gpt-image-1.5", "quality", "ultra"),
+        ("mock/gpt-image-2.6-flare", "size", "256x256"),
+        ("mock/gpt-image-2.6-flare", "style", "vivid"),
+        ("mock/gpt-image-2.6-sunburst", "quality", "ultra"),
         ("mock/gpt-image-2.6-flare", "quality", "xhigh"),
     ] {
         let form = Form::new()
@@ -465,13 +464,13 @@ async fn an_unsupported_edit_value_is_a_400_before_any_hold_or_provider_call() {
 }
 
 #[tokio::test]
-async fn a_gpt_image_1_mini_edit_is_sent_only_the_fields_it_supports() {
+async fn a_gpt_image_edit_is_sent_only_the_fields_it_supports() {
     let mock = MockLlm::start().await.unwrap();
     let server = unbilled_server(&mock).await;
 
-    // As Creator may send it: high fidelity, which the mini model refuses
+    // As Creator may send it: high fidelity, which no priced model takes
     let form = Form::new()
-        .text("model", "mock/gpt-image-1-mini")
+        .text("model", "mock/gpt-image-2.6-flare")
         .text("prompt", "make it blue")
         .part("image[]", image(b"ref-one", "og.png"))
         .text("quality", "low")
@@ -491,7 +490,7 @@ async fn a_gpt_image_1_mini_edit_is_sent_only_the_fields_it_supports() {
     assert_eq!(
         upstream_text(&mock),
         pairs(&[
-            ("model", "gpt-image-1-mini"),
+            ("model", "gpt-image-2.6-flare"),
             ("prompt", "make it blue"),
             ("quality", "low"),
             ("size", "1024x1024"),
@@ -501,30 +500,6 @@ async fn a_gpt_image_1_mini_edit_is_sent_only_the_fields_it_supports() {
             ("output_format", "webp"),
             ("output_compression", "80"),
             ("user", "u1"),
-        ])
-    );
-}
-
-#[tokio::test]
-async fn a_gpt_image_1_5_edit_keeps_its_input_fidelity() {
-    let mock = MockLlm::start().await.unwrap();
-    let server = unbilled_server(&mock).await;
-
-    let form = Form::new()
-        .text("model", "mock/gpt-image-1.5")
-        .text("prompt", "make it blue")
-        .part("image[]", image(b"ref-one", "og.png"))
-        .text("input_fidelity", "high")
-        .text("partial_images", "1");
-    let resp = send_edit(&server, form).await;
-
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        upstream_text(&mock),
-        pairs(&[
-            ("model", "gpt-image-1.5"),
-            ("prompt", "make it blue"),
-            ("input_fidelity", "high"),
         ])
     );
 }

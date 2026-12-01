@@ -219,7 +219,7 @@ async fn an_image_generation_names_its_charge_in_the_header_and_body() {
     let response = post(
         &server,
         "/v1/images/generations",
-        &serde_json::json!({ "model": "mock/gpt-image-1.5", "prompt": "a fox", "n": 1, "size": "1024x1024" }),
+        &serde_json::json!({ "model": "mock/gpt-image-2.6-sunburst", "prompt": "a fox", "n": 1, "size": "1024x1024" }),
     )
     .await;
     let header = charge_header(&response).expect("a charge id header");
@@ -372,13 +372,14 @@ async fn a_gpt_image_generation_reports_its_cost_and_debits_it() {
     let response = post(
         &server,
         "/v1/images/generations",
-        &serde_json::json!({ "model": "mock/gpt-image-1-mini", "prompt": "a fox", "quality": "low", "size": "1024x1024" }),
+        &serde_json::json!({ "model": "mock/gpt-image-2.6-flare", "prompt": "a fox", "quality": "low", "size": "1024x1024" }),
     )
     .await;
 
-    // No usage reported, so charged as held: the low 1024x1024 image
-    // ($0.005) plus the 5-byte prompt and 64 tokens of overhead at $2/M
-    assert_cost_matches_debit(&response, &aether, 0.005 + 69.0 * 2.0 / 1_000_000.0).await;
+    // No usage reported, so charged as held: the low 1024x1024 image (823
+    // calculator tokens plus 5% headroom, so 865, at $30/M) plus the 5-byte
+    // prompt and 64 tokens of overhead at $5/M
+    assert_cost_matches_debit(&response, &aether, 865.0f64.mul_add(30.0, 69.0 * 5.0) / 1_000_000.0).await;
     assert_eq!(charge_header(&response), Some(settled_key(&aether).await));
     let body: serde_json::Value = response.json().await.unwrap();
     assert!(body["data"][0]["b64_json"].is_string());

@@ -673,27 +673,11 @@ pub const MOCK_EDIT_USAGE: (u64, u64, u64) = (10_000, 50, 1056);
 /// Edit fields each model family accepts, as `OpenAI` documents them; the
 /// mock refuses any other with a 400, like the real API
 ///
-/// Only `gpt-image-1.5` is documented to take `input_fidelity`, so the field
-/// is refused on every other model; `partial_images` needs a stream, which
-/// the gateway never requests
+/// No priced model is documented to take `input_fidelity`, so the field is
+/// refused on every model; `partial_images` needs a stream, which the
+/// gateway never requests
 fn accepted_edit_params(model: &str) -> &'static [&'static str] {
     match model {
-        "gpt-image-1.5" => &[
-            "model",
-            "prompt",
-            "image",
-            "image[]",
-            "mask",
-            "n",
-            "user",
-            "size",
-            "quality",
-            "background",
-            "output_format",
-            "output_compression",
-            "moderation",
-            "input_fidelity",
-        ],
         m if m.starts_with("gpt-image-") => &[
             "model",
             "prompt",

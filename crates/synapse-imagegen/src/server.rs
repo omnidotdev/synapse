@@ -54,7 +54,7 @@ impl Server {
 
     /// Provider for a model id
     ///
-    /// Model format: "provider/model" (e.g. "openai/gpt-image-1.5"). If no
+    /// Model format: "provider/model" (e.g. "openai/gpt-image-2.6-sunburst"). If no
     /// provider prefix, uses the first configured provider
     fn provider_for(&self, model: &str) -> crate::error::Result<&dyn ImageGenProvider> {
         let provider_name = model.split_once('/').map_or("", |(provider, _)| provider);
@@ -261,7 +261,6 @@ impl Server {
             size: request.size.as_deref(),
             n: request.n,
             input_images,
-            high_fidelity: request.input_fidelity.as_deref() == Some("high"),
             prompt_bytes: request.prompt.len(),
         });
 
@@ -300,7 +299,6 @@ impl Server {
             size: request.size.as_deref(),
             n: request.n,
             input_images: 0,
-            high_fidelity: false,
             prompt_bytes: request.prompt.len(),
         });
         Ok(Some((price, estimate)))
@@ -859,8 +857,9 @@ mod spend_tests {
         assert!(matches!(err, ImageGenError::InvalidRequest(_)));
     }
 
-    // 4,000 output tokens at gpt-image-1.5's $32/M plus 10 text input tokens
-    // at $5/M is $0.12805 upstream, $0.2561 at the 2.0 product margin
+    // 4,000 output tokens at gpt-image-2.6-sunburst's $30/M plus 10 text
+    // input tokens at $5/M is $0.12005 upstream, $0.2401 at the 2.0 product
+    // margin
     #[tokio::test]
     async fn gpt_image_generation_is_charged_from_reported_usage() {
         let (provider, aether) = (MockServer::start().await, MockServer::start().await);
@@ -892,9 +891,9 @@ mod spend_tests {
         Mock::given(method("POST"))
             .and(path("/credits/creator/user/u1/holds/settle"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
-                "amount": 0.2561,
+                "amount": 0.2401,
                 "referenceType": "image_generation",
-                "description": "openai/gpt-image-1.5"
+                "description": "openai/gpt-image-2.6-sunburst"
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "success": true })))
             .expect(1)
@@ -902,7 +901,7 @@ mod spend_tests {
             .await;
 
         let request: ImageRequest = serde_json::from_value(serde_json::json!({
-            "prompt": "a fox", "model": "openai/gpt-image-1.5", "quality": "high"
+            "prompt": "a fox", "model": "openai/gpt-image-2.6-sunburst", "quality": "high"
         }))
         .unwrap();
 
@@ -1118,7 +1117,7 @@ mod spend_tests {
             .await;
 
         server(&provider, &aether)
-            .edit(&edit_request("openai/gpt-image-1.5"), &myfi_context())
+            .edit(&edit_request("openai/gpt-image-2.6-sunburst"), &myfi_context())
             .await
             .unwrap();
     }
