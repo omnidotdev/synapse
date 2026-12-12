@@ -1,5 +1,11 @@
 # synapse
 
+## 0.1.1
+
+### Patch Changes
+
+- [#180](https://github.com/omnidotdev/synapse/pull/180) [`03f9d8e`](https://github.com/omnidotdev/synapse/commit/03f9d8ed24aebd41ff5218cbd640673d3af6e613) Thanks [@coopbri](https://github.com/coopbri)! - Pin Fractal's in-app assistant to Claude Sonnet 5.5 in production: Fractal's product-scoped keys may use only that model, at the fleet 2.0 retail margin, spending the workspace's pooled Omni credits, with no failover to another model or provider and no free-allowance model
+
 ## 0.1.0
 
 ### Minor Changes
