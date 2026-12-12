@@ -383,6 +383,7 @@ facet = 2.0
 keystone = 2.0
 myfi = 2.0
 backfeed = 2.0
+fractal = 2.0
 
 # Products that include AI in their SaaS tier (bounded by a monthly fair-use
 # allowance, `ai_included_credits` in the catalog), as product to the Aether
@@ -441,6 +442,14 @@ free_model = "anthropic/claude-haiku-5-5"
 [billing.products.myfi]
 models = ["anthropic/claude-haiku-5-5"]
 default_model = "anthropic/claude-haiku-5-5"
+
+# Fractal's in-app assistant (beta) runs a tool-calling agent loop on Sonnet
+# 5.5 only, spending the workspace's Omni credits (each paid tier grants a
+# monthly allowance). One model and no free model: no failover to another
+# model or provider, and the card-verified free allowance serves it nothing
+[billing.products.fractal]
+models = ["anthropic/claude-sonnet-5-5"]
+default_model = "anthropic/claude-sonnet-5-5"
 
 [billing.managed_providers.openai]
 api_key = "{{ env.OPENAI_API_KEY }}"

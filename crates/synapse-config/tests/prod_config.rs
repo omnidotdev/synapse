@@ -139,6 +139,21 @@ fn prod_config_declares_product_model_policies() {
     assert_eq!(myfi.default_model, "anthropic/claude-haiku-5-5");
     assert_eq!(myfi.models, ["anthropic/claude-haiku-5-5"]);
 
+    // Fractal's in-app assistant is pinned to Sonnet 5.5: one model, so it
+    // never fails over to another provider, and no free model
+    let fractal = &billing.products["fractal"];
+    assert_eq!(fractal.default_model, "anthropic/claude-sonnet-5-5");
+    assert_eq!(fractal.models, ["anthropic/claude-sonnet-5-5"]);
+    assert_eq!(fractal.free_model, None);
+    assert!(
+        (billing.product_margins.get("fractal").copied().unwrap_or_default() - 2.0).abs() < f64::EPSILON,
+        "fractal must carry the fleet retail margin"
+    );
+    assert!(
+        !billing.included_allowance_products.contains_key("fractal"),
+        "fractal spends the pooled credit wallet, not an included allowance meter"
+    );
+
     // Creator reads its picker from the gateway; Haiku 5.5 default, with
     // GPT-4o mini kept as its OpenAI option
     let creator = &billing.products["creator"];
