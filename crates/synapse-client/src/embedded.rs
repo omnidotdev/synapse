@@ -82,6 +82,7 @@ fn to_internal_message(msg: &types::Message) -> llm::Message {
         name: None,
         tool_calls,
         tool_call_id: msg.tool_call_id.clone(),
+        is_error: false,
     }
 }
 

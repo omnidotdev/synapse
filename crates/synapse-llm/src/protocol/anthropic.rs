@@ -91,9 +91,10 @@ pub enum AnthropicContentBlock {
     ToolResult {
         /// Tool use ID this result responds to
         tool_use_id: String,
-        /// Result content
+        /// Result content: a string, or an array of content blocks (text,
+        /// image)
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        content: Option<String>,
+        content: Option<AnthropicContent>,
         /// Whether the tool call errored
         #[serde(default, skip_serializing_if = "Option::is_none")]
         is_error: Option<bool>,
