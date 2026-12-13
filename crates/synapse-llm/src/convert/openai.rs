@@ -73,6 +73,7 @@ impl From<OpenAiMessage> for Message {
             name: msg.name,
             tool_calls,
             tool_call_id: msg.tool_call_id,
+            is_error: false,
         }
     }
 }
@@ -238,6 +239,7 @@ impl From<&Message> for OpenAiMessage {
         };
 
         let content = match &msg.content {
+            _ if msg.role == Role::Tool => Some(OpenAiContent::Text(openai_tool_content(msg))),
             Content::Text(text) => Some(OpenAiContent::Text(text.clone())),
             Content::Parts(parts) => Some(OpenAiContent::Parts(parts.iter().map(Into::into).collect())),
         };
@@ -264,6 +266,16 @@ impl From<&Message> for OpenAiMessage {
             tool_call_id: msg.tool_call_id.clone(),
         }
     }
+}
+
+/// The content of a tool message as `OpenAI` takes it
+///
+/// `OpenAI` tool messages carry text only and have no error flag, so the
+/// result's text parts are joined (images dropped) and a failed call's
+/// result is prefixed with `Error: ` to keep the failure visible to the model
+fn openai_tool_content(msg: &Message) -> String {
+    let text = msg.content.as_text();
+    if msg.is_error { format!("Error: {text}") } else { text }
 }
 
 impl From<&ContentPart> for OpenAiContentPart {
@@ -512,5 +524,82 @@ mod effort_tests {
         .unwrap();
 
         assert!(sent_to_openai(&inbound.into()).get("reasoning_effort").is_none());
+    }
+}
+
+#[cfg(test)]
+mod tool_result_tests {
+    use serde_json::json;
+
+    use crate::protocol::anthropic::AnthropicRequest;
+    use crate::protocol::openai::OpenAiRequest;
+    use crate::types::CompletionRequest;
+
+    #[test]
+    fn anthropic_parallel_tool_results_become_one_openai_tool_message_each() {
+        let inbound: AnthropicRequest = serde_json::from_value(json!({
+            "model": "gpt-test",
+            "max_tokens": 100,
+            "messages": [
+                {"role": "user", "content": "inspect the repo"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_a", "name": "read_file", "input": {"path": "a.rs"}},
+                    {"type": "tool_use", "id": "toolu_b", "name": "read_file", "input": {"path": "b.rs"}},
+                    {"type": "tool_use", "id": "toolu_c", "name": "read_file", "input": {"path": "c.rs"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_a", "content": "fn a() {}"},
+                    {"type": "tool_result", "tool_use_id": "toolu_b", "content": "no such file", "is_error": true},
+                    {"type": "tool_result", "tool_use_id": "toolu_c", "content": [
+                        {"type": "text", "text": "fn c() "},
+                        {"type": "text", "text": "{}"},
+                    ]},
+                    {"type": "text", "text": "Now fix the bug"},
+                ]},
+            ],
+        }))
+        .unwrap();
+        let internal: CompletionRequest = inbound.into();
+
+        let sent = serde_json::to_value(OpenAiRequest::from(&internal)).unwrap();
+
+        let messages = sent["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 6);
+        assert_eq!(messages[1]["tool_calls"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            messages[2],
+            json!({"role": "tool", "content": "fn a() {}", "tool_call_id": "toolu_a"})
+        );
+        // OpenAI tool messages have no error flag, so the error rides in the content
+        assert_eq!(
+            messages[3],
+            json!({"role": "tool", "content": "Error: no such file", "tool_call_id": "toolu_b"})
+        );
+        assert_eq!(
+            messages[4],
+            json!({"role": "tool", "content": "fn c() {}", "tool_call_id": "toolu_c"})
+        );
+        assert_eq!(messages[5], json!({"role": "user", "content": "Now fix the bug"}));
+    }
+
+    #[test]
+    fn openai_tool_messages_pass_through_unchanged() {
+        let messages = json!([
+            {"role": "user", "content": "inspect the repo"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "call_a", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                {"id": "call_b", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "content": "fn a() {}", "tool_call_id": "call_a"},
+            {"role": "tool", "content": "Error: no such file", "tool_call_id": "call_b"},
+        ]);
+        let inbound: OpenAiRequest =
+            serde_json::from_value(json!({"model": "gpt-test", "messages": messages})).unwrap();
+        let internal: CompletionRequest = inbound.into();
+
+        let sent = serde_json::to_value(OpenAiRequest::from(&internal)).unwrap();
+
+        assert_eq!(sent["messages"][2], messages[2]);
+        assert_eq!(sent["messages"][3], messages[3]);
     }
 }

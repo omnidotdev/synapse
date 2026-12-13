@@ -30,6 +30,10 @@ pub struct Message {
     /// ID of the tool call this message is a response to
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Whether this tool result reports a failed tool call (tool messages
+    /// only)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
 }
 
 /// Message content, either plain text or structured parts

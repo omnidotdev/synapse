@@ -76,12 +76,13 @@ impl From<AnthropicRequest> for CompletionRequest {
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
+                is_error: false,
             });
         }
 
         // Convert Anthropic messages
         for msg in req.messages {
-            messages.push(anthropic_message_to_internal(msg));
+            messages.extend(anthropic_message_to_internal(msg));
         }
 
         Self {
@@ -112,89 +113,127 @@ impl From<AnthropicRequest> for CompletionRequest {
 }
 
 /// Convert a single Anthropic message to internal representation
-fn anthropic_message_to_internal(msg: AnthropicMessage) -> Message {
+///
+/// A user message answering parallel tool calls carries several
+/// `tool_result` blocks. Each becomes its own `Role::Tool` message, in
+/// order, and any text or images alongside them follow as one user message
+/// (Anthropic requires the results to lead the content, and `OpenAI`
+/// requires tool messages to follow the assistant turn directly)
+fn anthropic_message_to_internal(msg: AnthropicMessage) -> Vec<Message> {
     let role = match msg.role.as_str() {
         "assistant" => Role::Assistant,
         _ => Role::User,
     };
 
-    match msg.content {
-        AnthropicContent::Text(text) => Message {
-            role,
-            content: Content::Text(text),
-            name: None,
-            tool_calls: None,
-            tool_call_id: None,
-        },
-        AnthropicContent::Blocks(blocks) => {
-            let mut text_parts = Vec::new();
-            let mut tool_calls = Vec::new();
-            let mut tool_call_id = None;
-            let mut tool_result_content = None;
+    let blocks = match msg.content {
+        AnthropicContent::Text(text) => {
+            return vec![Message {
+                role,
+                content: Content::Text(text),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                is_error: false,
+            }];
+        }
+        AnthropicContent::Blocks(blocks) => blocks,
+    };
 
-            for block in blocks {
-                match block {
-                    AnthropicContentBlock::Text { text } => {
-                        text_parts.push(ContentPart::Text { text });
-                    }
-                    AnthropicContentBlock::Image { source } => {
-                        // Convert to internal image representation
-                        let url = if source.source_type == "base64" {
-                            let mime = source.media_type.unwrap_or_else(|| "image/png".to_owned());
-                            format!("data:{mime};base64,{}", source.data)
-                        } else {
-                            source.data
-                        };
-                        text_parts.push(ContentPart::Image { url, detail: None });
-                    }
-                    AnthropicContentBlock::ToolUse { id, name, input } => {
-                        let arguments = serde_json::to_string(&input).unwrap_or_else(|_| "{}".to_owned());
-                        tool_calls.push(ToolCall {
-                            id,
-                            function: FunctionCall { name, arguments },
-                        });
-                    }
-                    AnthropicContentBlock::ToolResult {
-                        tool_use_id, content, ..
-                    } => {
-                        tool_call_id = Some(tool_use_id);
-                        tool_result_content = content;
-                    }
-                    AnthropicContentBlock::Unknown => {}
-                }
+    let mut messages = Vec::new();
+    let mut parts = Vec::new();
+    let mut tool_calls = Vec::new();
+
+    for block in blocks {
+        match block {
+            AnthropicContentBlock::Text { text } => {
+                parts.push(ContentPart::Text { text });
             }
-
-            // If this is a tool result message, return it as such
-            if let Some(tc_id) = tool_call_id {
-                return Message {
+            AnthropicContentBlock::Image { source } => {
+                parts.push(anthropic_image_to_internal(source));
+            }
+            AnthropicContentBlock::ToolUse { id, name, input } => {
+                let arguments = serde_json::to_string(&input).unwrap_or_else(|_| "{}".to_owned());
+                tool_calls.push(ToolCall {
+                    id,
+                    function: FunctionCall { name, arguments },
+                });
+            }
+            AnthropicContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => {
+                messages.push(Message {
                     role: Role::Tool,
-                    content: Content::Text(tool_result_content.unwrap_or_default()),
+                    content: tool_result_content_to_internal(content),
                     name: None,
                     tool_calls: None,
-                    tool_call_id: Some(tc_id),
-                };
+                    tool_call_id: Some(tool_use_id),
+                    is_error: is_error.unwrap_or(false),
+                });
             }
-
-            let content = if text_parts.len() == 1 {
-                match text_parts.into_iter().next() {
-                    Some(ContentPart::Text { text }) => Content::Text(text),
-                    Some(other) => Content::Parts(vec![other]),
-                    None => Content::Text(String::new()),
-                }
-            } else if text_parts.is_empty() {
-                Content::Text(String::new())
-            } else {
-                Content::Parts(text_parts)
-            };
-
-            Message {
-                role,
-                content,
-                name: None,
-                tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
-                tool_call_id: None,
-            }
+            AnthropicContentBlock::Unknown => {}
         }
+    }
+
+    // A message of only tool results needs no trailing message
+    if !messages.is_empty() && parts.is_empty() && tool_calls.is_empty() {
+        return messages;
+    }
+
+    let content = if parts.len() == 1 {
+        match parts.into_iter().next() {
+            Some(ContentPart::Text { text }) => Content::Text(text),
+            Some(other) => Content::Parts(vec![other]),
+            None => Content::Text(String::new()),
+        }
+    } else if parts.is_empty() {
+        Content::Text(String::new())
+    } else {
+        Content::Parts(parts)
+    };
+
+    messages.push(Message {
+        role,
+        content,
+        name: None,
+        tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
+        tool_call_id: None,
+        is_error: false,
+    });
+    messages
+}
+
+/// Convert an Anthropic image source to an internal image part
+fn anthropic_image_to_internal(source: AnthropicImageSource) -> ContentPart {
+    let url = if source.source_type == "base64" {
+        let mime = source.media_type.unwrap_or_else(|| "image/png".to_owned());
+        format!("data:{mime};base64,{}", source.data)
+    } else {
+        source.data
+    };
+    ContentPart::Image { url, detail: None }
+}
+
+/// Convert a `tool_result` block's content to internal content
+///
+/// The string form stays text. The array form keeps its text and image
+/// blocks as parts, so it returns to Anthropic as an array; any other block
+/// kind is dropped
+fn tool_result_content_to_internal(content: Option<AnthropicContent>) -> Content {
+    match content {
+        None => Content::Text(String::new()),
+        Some(AnthropicContent::Text(text)) => Content::Text(text),
+        Some(AnthropicContent::Blocks(blocks)) => Content::Parts(
+            blocks
+                .into_iter()
+                .filter_map(|block| match block {
+                    AnthropicContentBlock::Text { text } => Some(ContentPart::Text { text }),
+                    AnthropicContentBlock::Image { source } => Some(anthropic_image_to_internal(source)),
+                    _ => None,
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -239,9 +278,7 @@ impl From<&CompletionRequest> for AnthropicRequest {
                 Role::System => {
                     system = Some(msg.content.as_text());
                 }
-                _ => {
-                    messages.push(internal_message_to_anthropic(msg));
-                }
+                _ => push_anthropic_message(&mut messages, msg),
             }
         }
 
@@ -309,26 +346,102 @@ fn anthropic_effort(effort: &str) -> &str {
     }
 }
 
+/// Append an internal message to the Anthropic message list
+///
+/// Anthropic expects every result for one assistant turn's tool calls in the
+/// single user message that follows it, so a run of tool messages becomes
+/// one user message with a `tool_result` block per result. A user message
+/// right after the run joins it as trailing blocks, the shape Anthropic
+/// requires for text sent alongside tool results
+fn push_anthropic_message(messages: &mut Vec<AnthropicMessage>, msg: &Message) {
+    match (&msg.role, &msg.tool_call_id) {
+        (Role::Tool, Some(tool_call_id)) => {
+            let block = AnthropicContentBlock::ToolResult {
+                tool_use_id: tool_call_id.clone(),
+                content: Some(match &msg.content {
+                    Content::Text(text) => AnthropicContent::Text(text.clone()),
+                    Content::Parts(parts) => {
+                        AnthropicContent::Blocks(parts.iter().map(internal_part_to_anthropic).collect())
+                    }
+                }),
+                is_error: msg.is_error.then_some(true),
+            };
+            if let Some(blocks) = open_tool_results(messages) {
+                blocks.push(block);
+            } else {
+                messages.push(AnthropicMessage {
+                    role: "user".to_owned(),
+                    content: AnthropicContent::Blocks(vec![block]),
+                });
+            }
+        }
+        (Role::User, _) if msg.tool_calls.is_none() => {
+            if let Some(blocks) = open_tool_results(messages) {
+                match &msg.content {
+                    Content::Text(text) if text.is_empty() => {}
+                    Content::Text(text) => blocks.push(AnthropicContentBlock::Text { text: text.clone() }),
+                    Content::Parts(parts) => blocks.extend(parts.iter().map(internal_part_to_anthropic)),
+                }
+            } else {
+                messages.push(internal_message_to_anthropic(msg));
+            }
+        }
+        _ => messages.push(internal_message_to_anthropic(msg)),
+    }
+}
+
+/// The blocks of the last message when it is a user message ending in a
+/// `tool_result`, so further results (and their accompanying text) can join
+/// it
+fn open_tool_results(messages: &mut [AnthropicMessage]) -> Option<&mut Vec<AnthropicContentBlock>> {
+    let last = messages.last_mut()?;
+    if last.role != "user" {
+        return None;
+    }
+    match &mut last.content {
+        AnthropicContent::Blocks(blocks) if matches!(blocks.last(), Some(AnthropicContentBlock::ToolResult { .. })) => {
+            Some(blocks)
+        }
+        _ => None,
+    }
+}
+
+/// Convert an internal content part to an Anthropic content block
+fn internal_part_to_anthropic(part: &ContentPart) -> AnthropicContentBlock {
+    match part {
+        ContentPart::Text { text } => AnthropicContentBlock::Text { text: text.clone() },
+        ContentPart::Image { url, .. } => {
+            // Parse data URI or use URL directly
+            if let Some(rest) = url.strip_prefix("data:")
+                && let Some((mime_and_encoding, data)) = rest.split_once(',')
+            {
+                let media_type = mime_and_encoding.strip_suffix(";base64").unwrap_or(mime_and_encoding);
+                AnthropicContentBlock::Image {
+                    source: AnthropicImageSource {
+                        source_type: "base64".to_owned(),
+                        media_type: Some(media_type.to_owned()),
+                        data: data.to_owned(),
+                    },
+                }
+            } else {
+                AnthropicContentBlock::Image {
+                    source: AnthropicImageSource {
+                        source_type: "url".to_owned(),
+                        media_type: None,
+                        data: url.clone(),
+                    },
+                }
+            }
+        }
+    }
+}
+
 /// Convert an internal message to Anthropic wire format
 fn internal_message_to_anthropic(msg: &Message) -> AnthropicMessage {
     let role = match msg.role {
         Role::Assistant => "assistant",
         Role::Tool | Role::User | Role::System => "user",
     };
-
-    // Handle tool result messages
-    if msg.role == Role::Tool
-        && let Some(tool_call_id) = &msg.tool_call_id
-    {
-        return AnthropicMessage {
-            role: "user".to_owned(),
-            content: AnthropicContent::Blocks(vec![AnthropicContentBlock::ToolResult {
-                tool_use_id: tool_call_id.clone(),
-                content: Some(msg.content.as_text()),
-                is_error: None,
-            }]),
-        };
-    }
 
     // Handle assistant messages with tool calls
     if let Some(tool_calls) = &msg.tool_calls {
@@ -357,38 +470,7 @@ fn internal_message_to_anthropic(msg: &Message) -> AnthropicMessage {
     // Handle regular content
     let content = match &msg.content {
         Content::Text(text) => AnthropicContent::Text(text.clone()),
-        Content::Parts(parts) => {
-            let blocks = parts
-                .iter()
-                .map(|part| match part {
-                    ContentPart::Text { text } => AnthropicContentBlock::Text { text: text.clone() },
-                    ContentPart::Image { url, .. } => {
-                        // Parse data URI or use URL directly
-                        if let Some(rest) = url.strip_prefix("data:")
-                            && let Some((mime_and_encoding, data)) = rest.split_once(',')
-                        {
-                            let media_type = mime_and_encoding.strip_suffix(";base64").unwrap_or(mime_and_encoding);
-                            AnthropicContentBlock::Image {
-                                source: AnthropicImageSource {
-                                    source_type: "base64".to_owned(),
-                                    media_type: Some(media_type.to_owned()),
-                                    data: data.to_owned(),
-                                },
-                            }
-                        } else {
-                            AnthropicContentBlock::Image {
-                                source: AnthropicImageSource {
-                                    source_type: "url".to_owned(),
-                                    media_type: None,
-                                    data: url.clone(),
-                                },
-                            }
-                        }
-                    }
-                })
-                .collect();
-            AnthropicContent::Blocks(blocks)
-        }
+        Content::Parts(parts) => AnthropicContent::Blocks(parts.iter().map(internal_part_to_anthropic).collect()),
     };
 
     AnthropicMessage {
@@ -1080,5 +1162,171 @@ mod tests {
         for effort in ["low", "medium", "high", "xhigh", "max"] {
             assert_eq!(anthropic_effort(effort), effort);
         }
+    }
+
+    /// The assistant turn of a parallel tool call, plus the user turn that
+    /// answers it with `results`
+    fn parallel_tool_turns(results: &serde_json::Value) -> serde_json::Value {
+        json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 4000,
+            "messages": [
+                {"role": "user", "content": "inspect the repo"},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "Reading three files"},
+                    {"type": "tool_use", "id": "toolu_a", "name": "read_file", "input": {"path": "a.rs"}},
+                    {"type": "tool_use", "id": "toolu_b", "name": "read_file", "input": {"path": "b.rs"}},
+                    {"type": "tool_use", "id": "toolu_c", "name": "read_file", "input": {"path": "c.rs"}},
+                ]},
+                {"role": "user", "content": results},
+            ],
+        })
+    }
+
+    #[test]
+    fn parallel_tool_results_round_trip_intact() {
+        let results = json!([
+            {"type": "tool_result", "tool_use_id": "toolu_a", "content": "fn a() {}"},
+            {"type": "tool_result", "tool_use_id": "toolu_b", "content": "no such file", "is_error": true},
+            {"type": "tool_result", "tool_use_id": "toolu_c", "content": "fn c() {}"},
+        ]);
+
+        let sent = anthropic_round_trip(&parallel_tool_turns(&results));
+
+        assert_eq!(sent["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(sent["messages"][2], json!({"role": "user", "content": results}));
+    }
+
+    #[test]
+    fn parallel_tool_results_become_one_internal_tool_message_each() {
+        let inbound: AnthropicRequest = serde_json::from_value(parallel_tool_turns(&json!([
+            {"type": "tool_result", "tool_use_id": "toolu_a", "content": "fn a() {}"},
+            {"type": "tool_result", "tool_use_id": "toolu_b", "content": "no such file", "is_error": true},
+        ])))
+        .unwrap();
+        let internal = serde_json::to_value(CompletionRequest::from(inbound)).unwrap();
+
+        let messages = internal["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(
+            messages[2],
+            json!({"role": "tool", "content": "fn a() {}", "tool_call_id": "toolu_a"})
+        );
+        assert_eq!(
+            messages[3],
+            json!({"role": "tool", "content": "no such file", "tool_call_id": "toolu_b", "is_error": true})
+        );
+    }
+
+    #[test]
+    fn tool_result_content_accepts_a_block_array() {
+        let results = json!([
+            {"type": "tool_result", "tool_use_id": "toolu_a", "content": [
+                {"type": "text", "text": "line one\n"},
+                {"type": "text", "text": "line two"},
+            ]},
+            {"type": "tool_result", "tool_use_id": "toolu_b", "content": [
+                {"type": "text", "text": "screenshot"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+            ]},
+            {"type": "tool_result", "tool_use_id": "toolu_c", "content": "plain"},
+        ]);
+        let body = parallel_tool_turns(&results);
+
+        let inbound: AnthropicRequest = serde_json::from_value(body.clone()).unwrap();
+        let internal = CompletionRequest::from(inbound);
+        assert_eq!(internal.messages[2].content.as_text(), "line one\nline two");
+        assert_eq!(internal.messages[3].content.as_text(), "screenshot");
+
+        let sent = anthropic_round_trip(&body);
+        assert_eq!(sent["messages"][2], json!({"role": "user", "content": results}));
+    }
+
+    #[test]
+    fn text_alongside_tool_results_is_kept() {
+        let results = json!([
+            {"type": "tool_result", "tool_use_id": "toolu_a", "content": "fn a() {}"},
+            {"type": "tool_result", "tool_use_id": "toolu_b", "content": "fn b() {}"},
+            {"type": "text", "text": "Now fix the bug in b.rs"},
+        ]);
+        let body = parallel_tool_turns(&results);
+
+        let inbound: AnthropicRequest = serde_json::from_value(body.clone()).unwrap();
+        let internal = serde_json::to_value(CompletionRequest::from(inbound)).unwrap();
+        let messages = internal["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[2]["tool_call_id"], "toolu_a");
+        assert_eq!(messages[3]["tool_call_id"], "toolu_b");
+        assert_eq!(
+            messages[4],
+            json!({"role": "user", "content": "Now fix the bug in b.rs"})
+        );
+
+        let sent = anthropic_round_trip(&body);
+        assert_eq!(sent["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(sent["messages"][2], json!({"role": "user", "content": results}));
+    }
+
+    #[test]
+    fn consecutive_internal_tool_messages_merge_into_one_anthropic_user_message() {
+        let inbound: crate::protocol::openai::OpenAiRequest = serde_json::from_value(json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "inspect the repo"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_a", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}},
+                    {"id": "call_b", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"b.rs\"}"}},
+                ]},
+                {"role": "tool", "tool_call_id": "call_a", "content": "fn a() {}"},
+                {"role": "tool", "tool_call_id": "call_b", "content": "fn b() {}"},
+                {"role": "user", "content": "thanks"},
+                {"role": "assistant", "content": "done"},
+            ],
+        }))
+        .unwrap();
+        let internal: CompletionRequest = inbound.into();
+
+        let sent = serde_json::to_value(AnthropicRequest::from(&internal)).unwrap();
+
+        let messages = sent["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(
+            messages[2],
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_a", "content": "fn a() {}"},
+                {"type": "tool_result", "tool_use_id": "call_b", "content": "fn b() {}"},
+                {"type": "text", "text": "thanks"},
+            ]})
+        );
+        assert_eq!(messages[3], json!({"role": "assistant", "content": "done"}));
+    }
+
+    #[test]
+    fn separate_tool_turns_stay_separate() {
+        let body = json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 4000,
+            "messages": [
+                {"role": "user", "content": "inspect the repo"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_a", "name": "read_file", "input": {"path": "a.rs"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_a", "content": "fn a() {}"},
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_b", "name": "read_file", "input": {"path": "b.rs"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_b", "content": "fn b() {}"},
+                ]},
+            ],
+        });
+
+        let sent = anthropic_round_trip(&body);
+
+        assert_eq!(sent["messages"], body["messages"]);
     }
 }
