@@ -14,54 +14,22 @@ permissions:
 
 jobs:
   release:
-    name: Handle release 🦋
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    outputs:
-      published: ${{ steps.changesets.outputs.published }}
-      publishedVersion: ${{ steps.changesets.outputs.publishedVersion }}
-      version_commit: ${{ steps.detect_version_commit.outputs.version_commit }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: oven-sh/setup-bun@v2
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Create release pull request
-        id: changesets
-        uses: changesets/action@v1.7.0
-        with:
-          version: bun run version && cargo update --workspace && git add synapse/Cargo.toml Cargo.lock
-          publish: |
-            echo "Publishing synapse@$(jq -r '.version' package.json)"
-          title: "chore(release): version packages"
-          commit: "chore(release): version packages"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Detect version commit
-        id: detect_version_commit
-        run: |
-          # Detect the merged "version packages" commit even when changesets/action sets published=false
-          FILES=$(git diff-tree --no-commit-id --name-only -r "$GITHUB_SHA")
-          if echo "$FILES" | grep -q '^CHANGELOG.md$' \
-            && echo "$FILES" | grep -q '^synapse/Cargo.toml$' \
-            && echo "$FILES" | grep -q '^package.json$'; then
-            echo "version_commit=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "version_commit=false" >> "$GITHUB_OUTPUT"
-          fi
+    uses: omnidotdev/.github/.github/workflows/release.yml@master
+    secrets: inherit
+    with:
+      timeout-minutes: 15
+      fetch-depth: 0
+      rust-toolchain: stable
+      version-script: "bun run version && cargo update --workspace && git add synapse/Cargo.toml Cargo.lock"
+      publish-script: "echo \"Publishing synapse@$(jq -r '.version' package.json)\""
+      pr-title: "chore(release): version packages"
+      commit-message: "chore(release): version packages"
+      version-commit-files: CHANGELOG.md synapse/Cargo.toml package.json
 
   build:
     name: Build ${{ matrix.target }} 🔨
     needs: release
-    if: needs.release.outputs.published == 'true' || needs.release.outputs.version_commit == 'true' || github.event_name == 'workflow_dispatch'
+    if: needs.release.outputs.published == 'true' || needs.release.outputs.version-commit == 'true' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 30
     runs-on: ${{ matrix.os }}
     strategy:
@@ -109,7 +77,7 @@ jobs:
   docker:
     name: Docker 🐳
     needs: release
-    if: needs.release.outputs.published == 'true' || needs.release.outputs.version_commit == 'true'
+    if: needs.release.outputs.published == 'true' || needs.release.outputs.version-commit == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -156,7 +124,7 @@ jobs:
   schema:
     name: Publish OpenAPI schema 📋
     needs: release
-    if: needs.release.outputs.published == 'true' || needs.release.outputs.version_commit == 'true'
+    if: needs.release.outputs.published == 'true' || needs.release.outputs.version-commit == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -183,7 +151,7 @@ jobs:
   publish:
     name: Create GitHub Release 📦
     needs: [release, build]
-    if: needs.release.outputs.published == 'true' || needs.release.outputs.version_commit == 'true' || github.event_name == 'workflow_dispatch'
+    if: needs.release.outputs.published == 'true' || needs.release.outputs.version-commit == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
