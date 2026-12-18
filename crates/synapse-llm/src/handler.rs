@@ -241,18 +241,23 @@ async fn anthropic_messages(
     axum::Extension(context): axum::Extension<RequestContext>,
     body: Bytes,
 ) -> Response {
-    // A body that repeats a field is read differently by parsers that keep
-    // the first value and parsers that keep the last, so the gateway's reading
-    // (guardrails, limits, billing) could differ from the upstream's
-    if let Err(reason) = reject_duplicate_fields(&body) {
-        return error_to_anthropic_response(LlmError::InvalidRequest(reason));
-    }
-    let value: serde_json::Value = match serde_json::from_slice(&body) {
+    // A body that repeats a field (at any depth) is read differently by
+    // parsers that keep the first value and parsers that keep the last, so the
+    // gateway's reading (guardrails, limits, billing) could differ from the
+    // upstream's
+    let value = match parse_strict(&body) {
         Ok(value) => value,
-        Err(_) => {
-            return error_to_anthropic_response(LlmError::InvalidRequest("request body is not valid JSON".to_owned()));
-        }
+        Err(reason) => return error_to_anthropic_response(LlmError::InvalidRequest(reason)),
     };
+    // A limit that is not a whole number is not one the gateway can clamp
+    if value
+        .get("max_tokens")
+        .is_some_and(|tokens| !tokens.is_null() && !tokens.is_u64())
+    {
+        return error_to_anthropic_response(LlmError::InvalidRequest(
+            "max_tokens must be a positive whole number".to_owned(),
+        ));
+    }
     let is_stream = value
         .get("stream")
         .and_then(serde_json::Value::as_bool)
@@ -330,37 +335,108 @@ async fn anthropic_messages(
     with_charge_header(response, &charges)
 }
 
-/// Refuse a JSON object body that repeats a top-level field
-fn reject_duplicate_fields(body: &[u8]) -> Result<(), String> {
-    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+/// Deepest JSON nesting accepted in a request body
+const MAX_BODY_DEPTH: usize = 100;
 
-    struct Fields;
+/// Parse a JSON body, refusing one that repeats an object field at any depth
+fn parse_strict(body: &[u8]) -> Result<serde_json::Value, String> {
+    use serde::de::DeserializeSeed;
 
-    impl<'de> Visitor<'de> for Fields {
-        type Value = Option<String>;
+    let repeated = std::cell::RefCell::new(None);
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let seed = StrictValue {
+        depth: 0,
+        repeated: &repeated,
+    };
+    let value = seed
+        .deserialize(&mut deserializer)
+        .and_then(|value| deserializer.end().map(|()| value))
+        .map_err(|_| "request body is not valid JSON".to_owned())?;
+    repeated.into_inner().map_or(Ok(value), |field| {
+        Err(format!("request body repeats the `{field}` field"))
+    })
+}
 
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a JSON object")
-        }
+/// Builds a JSON value, noting the first object field it sees repeated
+struct StrictValue<'a> {
+    depth: usize,
+    repeated: &'a std::cell::RefCell<Option<String>>,
+}
 
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut seen = std::collections::HashSet::new();
-            let mut repeated = None;
-            while let Some(key) = map.next_key::<String>()? {
-                map.next_value::<IgnoredAny>()?;
-                if !seen.insert(key.clone()) && repeated.is_none() {
-                    repeated = Some(key);
-                }
-            }
-            Ok(repeated)
-        }
+impl<'de> serde::de::DeserializeSeed<'de> for StrictValue<'_> {
+    type Value = serde_json::Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictValue<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
     }
 
-    let mut deserializer = serde_json::Deserializer::from_slice(body);
-    match deserializer.deserialize_map(Fields) {
-        Ok(Some(field)) => Err(format!("request body repeats the `{field}` field")),
-        // Anything else wrong with the body is reported by the parse that follows
-        Ok(None) | Err(_) => Ok(()),
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(serde_json::Number::from_f64(value).map_or(serde_json::Value::Null, serde_json::Value::Number))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        if self.depth >= MAX_BODY_DEPTH {
+            return Err(serde::de::Error::custom("nested too deeply"));
+        }
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(StrictValue {
+            depth: self.depth + 1,
+            repeated: self.repeated,
+        })? {
+            items.push(item);
+        }
+        Ok(serde_json::Value::Array(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        if self.depth >= MAX_BODY_DEPTH {
+            return Err(serde::de::Error::custom("nested too deeply"));
+        }
+        let mut fields = serde_json::Map::new();
+        while let Some(key) = access.next_key::<String>()? {
+            let value = access.next_value_seed(StrictValue {
+                depth: self.depth + 1,
+                repeated: self.repeated,
+            })?;
+            if fields.contains_key(&key) {
+                self.repeated.borrow_mut().get_or_insert(key);
+            } else {
+                fields.insert(key, value);
+            }
+        }
+        Ok(serde_json::Value::Object(fields))
     }
 }
 
@@ -614,13 +690,27 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_top_level_field_is_found() {
+    fn a_repeated_field_is_found_at_any_depth() {
+        let repeated = |body: &str| parse_strict(body.as_bytes()).unwrap_err();
         assert_eq!(
-            reject_duplicate_fields(br#"{"a":1,"model":"x","a":{"b":1}}"#),
-            Err("request body repeats the `a` field".to_owned())
+            repeated(r#"{"a":1,"model":"x","a":{"b":1}}"#),
+            "request body repeats the `a` field"
         );
-        // The same name nested is not a repeat
-        assert!(reject_duplicate_fields(br#"{"a":{"a":1},"b":[{"b":2},{"b":3}]}"#).is_ok());
-        assert!(reject_duplicate_fields(b"not json").is_ok());
+        assert_eq!(
+            repeated(r#"{"messages":[{"role":"user","cache_control":{"type":"a","type":"b"}}]}"#),
+            "request body repeats the `type` field"
+        );
+        // The same name in different objects is not a repeat
+        assert!(parse_strict(br#"{"a":{"a":1},"b":[{"b":2},{"b":3}]}"#).is_ok());
+        assert_eq!(parse_strict(b"not json").unwrap_err(), "request body is not valid JSON");
+        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        assert!(parse_strict(deep.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn the_strict_parse_reads_the_same_value_as_serde_json() {
+        let body = br#"{"n":5e4,"i":-3,"u":18446744073709551615,"s":"\u00e9","z":null,"b":true,"l":[1,{"k":[]}]}"#;
+        let strict = parse_strict(body).unwrap();
+        assert_eq!(strict, serde_json::from_slice::<serde_json::Value>(body).unwrap());
     }
 }

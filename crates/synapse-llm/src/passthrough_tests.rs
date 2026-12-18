@@ -84,6 +84,15 @@ async fn router_at(
     ctx: RequestContext,
     web_search_usd: Option<f64>,
 ) -> axum::Router {
+    llm_router(state_at(anthropic_uri, openai, aether, web_search_usd).await).layer(axum::Extension(ctx))
+}
+
+async fn state_at(
+    anthropic_uri: &str,
+    openai: &MockServer,
+    aether: Option<&MockServer>,
+    web_search_usd: Option<f64>,
+) -> LlmState {
     let mut config = LlmConfig::default();
     config.providers.insert(
         "anthropic".to_owned(),
@@ -114,7 +123,7 @@ async fn router_at(
         state.set_usage_recorder(UsageRecorder::new(client.clone(), MeterKeys::default()));
         state.set_billing_client(client);
     }
-    llm_router(state).layer(axum::Extension(ctx))
+    state
 }
 
 /// Managed context for facet user `usr_1` carrying the caller's own headers
@@ -128,7 +137,7 @@ fn caller_headers(ctx: &mut RequestContext) {
     let headers = &mut ctx.parts.headers;
     headers.insert(
         "anthropic-beta",
-        HeaderValue::from_static("prompt-caching-2024-07-31,context-1m-2025-08-07"),
+        HeaderValue::from_static("prompt-caching-2024-07-31,interleaved-thinking-2025-05-14"),
     );
     headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
     headers.insert(
@@ -242,7 +251,7 @@ async fn only_whitelisted_client_headers_reach_anthropic() {
     let header = |name: &str| upstream.headers.get(name).map(|v| v.to_str().unwrap().to_owned());
     assert_eq!(
         header("anthropic-beta").as_deref(),
-        Some("prompt-caching-2024-07-31,context-1m-2025-08-07")
+        Some("prompt-caching-2024-07-31,interleaved-thinking-2025-05-14")
     );
     assert_eq!(header("anthropic-version").as_deref(), Some("2023-06-01"));
     // The gateway's key, never the caller's
@@ -522,11 +531,7 @@ async fn a_managed_caller_never_sees_an_upstream_account_error() {
             502,
         ),
         (403, error_body("permission_error", "organization disabled"), 502),
-        (
-            400,
-            error_body("invalid_request_error", "Your credit balance is too low"),
-            502,
-        ),
+        (400, error_body("billing_error", "Your credit balance is too low"), 502),
         (500, error_body("api_error", "internal at 10.0.0.7"), 503),
     ] {
         let (got, text) = managed_error(status, body).await;
@@ -613,8 +618,64 @@ async fn a_long_retry_after_is_relayed_without_a_retry() {
     assert_eq!(upstream_requests(&anthropic).await.len(), 1);
 }
 
+fn with_beta(mut ctx: RequestContext, beta: &str) -> RequestContext {
+    ctx.parts
+        .headers
+        .insert("anthropic-beta", HeaderValue::from_str(beta).unwrap());
+    ctx
+}
+
 #[tokio::test]
-async fn a_managed_request_carries_only_betas_the_gateway_can_meter() {
+async fn a_managed_request_with_a_price_changing_beta_is_refused_naming_it() {
+    for beta in ["context-1m-2025-08-07", "files-api-2025-04-14", "fast-mode-2026-02-01"] {
+        let (anthropic, openai, aether) = (
+            MockServer::start().await,
+            MockServer::start().await,
+            MockServer::start().await,
+        );
+        mount_message(&anthropic).await;
+        mount_balance(&aether).await;
+        let ctx = with_beta(managed_context(), &format!("prompt-caching-2024-07-31,{beta}"));
+        let app = router(&anthropic, &openai, Some(&aether), ctx).await;
+
+        let (status, _, body) = body_of(
+            app.oneshot(messages_request(rich_body("anthropic/claude-test", false)))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{beta}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(body["error"]["message"].as_str().unwrap().contains(beta));
+        assert!(upstream_requests(&anthropic).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_byok_request_forwards_any_beta_and_a_managed_one_the_billable_betas() {
+    let (anthropic, openai) = (MockServer::start().await, MockServer::start().await);
+    mount_message(&anthropic).await;
+    let ctx = with_beta(
+        RequestContext::empty(),
+        "context-1m-2025-08-07,context-management-2025-06-27",
+    );
+    let app = router(&anthropic, &openai, None, ctx).await;
+    body_of(
+        app.oneshot(messages_request(rich_body("anthropic/claude-test", false)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        upstream_requests(&anthropic).await[0]
+            .headers
+            .get("anthropic-beta")
+            .unwrap(),
+        "context-1m-2025-08-07,context-management-2025-06-27"
+    );
+
     let (anthropic, openai, aether) = (
         MockServer::start().await,
         MockServer::start().await,
@@ -623,21 +684,162 @@ async fn a_managed_request_carries_only_betas_the_gateway_can_meter() {
     mount_message(&anthropic).await;
     mount_balance(&aether).await;
     mount_usage_meters(&aether).await;
-    let app = router(&anthropic, &openai, Some(&aether), managed_context()).await;
-
-    body_of(
+    let ctx = with_beta(managed_context(), "context-management-2025-06-27,web-fetch-2025-09-10");
+    let app = router(&anthropic, &openai, Some(&aether), ctx).await;
+    let (status, ..) = body_of(
         app.oneshot(messages_request(rich_body("anthropic/claude-test", false)))
             .await
             .unwrap(),
     )
     .await;
-
-    // The caller also asked for the long context premium beta
-    let upstream = &upstream_requests(&anthropic).await[0];
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        upstream.headers.get("anthropic-beta").unwrap(),
-        "prompt-caching-2024-07-31"
+        upstream_requests(&anthropic).await[0]
+            .headers
+            .get("anthropic-beta")
+            .unwrap(),
+        "context-management-2025-06-27,web-fetch-2025-09-10"
     );
+}
+
+#[tokio::test]
+async fn a_field_repeated_deep_in_the_body_is_refused() {
+    let (anthropic, openai) = (MockServer::start().await, MockServer::start().await);
+    mount_message(&anthropic).await;
+    let app = router(&anthropic, &openai, None, RequestContext::empty()).await;
+
+    let body = r#"{"model":"anthropic/claude-test","max_tokens":5,"messages":[{"role":"user","content":"hi","cache_control":{"type":"ephemeral","type":"ephemeral","ttl":"1h"}}]}"#;
+    let (status, _, text) = body_of(app.oneshot(messages_request(body.to_owned())).await.unwrap()).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8(text).unwrap().contains("repeats the `type` field"));
+    assert!(upstream_requests(&anthropic).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_output_limit_that_is_not_a_whole_number_is_refused() {
+    for limit in ["5e4", "50000.0", r#""50000""#, "-1", "true"] {
+        let (anthropic, openai) = (MockServer::start().await, MockServer::start().await);
+        mount_message(&anthropic).await;
+        let app = router(&anthropic, &openai, None, RequestContext::empty()).await;
+
+        let body = format!(
+            r#"{{"model":"anthropic/claude-test","max_tokens":{limit},"messages":[{{"role":"user","content":"hi"}}]}}"#
+        );
+        let (status, _, text) = body_of(app.oneshot(messages_request(body)).await.unwrap()).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{limit}");
+        let text: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        assert_eq!(text["error"]["type"], "invalid_request_error");
+        assert!(upstream_requests(&anthropic).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn regional_inference_is_refused_on_a_managed_key_unless_global() {
+    for (geo, refused) in [("us", true), ("global", false)] {
+        let (anthropic, openai, aether) = (
+            MockServer::start().await,
+            MockServer::start().await,
+            MockServer::start().await,
+        );
+        mount_message(&anthropic).await;
+        mount_balance(&aether).await;
+        mount_usage_meters(&aether).await;
+        let app = router(&anthropic, &openai, Some(&aether), managed_context()).await;
+
+        let extra = format!(r#""inference_geo":"{geo}""#);
+        let (status, ..) = body_of(app.oneshot(messages_request(body_with(&extra))).await.unwrap()).await;
+
+        assert_eq!(status == StatusCode::BAD_REQUEST, refused, "{geo}");
+    }
+}
+
+/// Matches a hold request whose `amount` is at least the given dollars
+struct HoldAtLeast(f64);
+
+impl wiremock::Match for HoldAtLeast {
+    fn matches(&self, request: &wiremock::Request) -> bool {
+        serde_json::from_slice::<serde_json::Value>(&request.body)
+            .ok()
+            .and_then(|body| body.get("amount").and_then(serde_json::Value::as_f64))
+            .is_some_and(|amount| amount >= self.0)
+    }
+}
+
+#[tokio::test]
+async fn the_spend_hold_includes_the_web_searches_a_request_may_run() {
+    let (anthropic, openai, aether) = (
+        MockServer::start().await,
+        MockServer::start().await,
+        MockServer::start().await,
+    );
+    mount_message(&anthropic).await;
+    mount_usage_meters(&aether).await;
+    // 64 output tokens at $2000/Mtok ($0.128) plus 5 searches at $0.01 ($0.05),
+    // at the 2.0 margin, before the (small) prompt
+    Mock::given(method("POST"))
+        .and(path("/credits/facet/user/usr_1/holds"))
+        .and(HoldAtLeast(0.356))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "held", "balance": 100.0 })),
+        )
+        .expect(1)
+        .mount(&aether)
+        .await;
+    let app = router_priced(&anthropic, &openai, Some(&aether), managed_context(), Some(0.01)).await;
+
+    let extra = r#""tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}]"#;
+    let (status, ..) = body_of(app.oneshot(messages_request(body_with(extra))).await.unwrap()).await;
+
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn byok_failures_never_trip_the_providers_health_but_managed_ones_do() {
+    let (anthropic, openai, aether) = (
+        MockServer::start().await,
+        MockServer::start().await,
+        MockServer::start().await,
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+        .mount(&anthropic)
+        .await;
+    mount_balance(&aether).await;
+    let state = state_at(&anthropic.uri(), &openai, Some(&aether), None).await;
+
+    let mut byok = RequestContext::empty();
+    byok.billing_identity = Some(synapse_core::BillingIdentity {
+        app_id: "facet".to_owned(),
+        entity_type: "user".to_owned(),
+        entity_id: "usr_2".to_owned(),
+        mode: synapse_core::BillingMode::Byok,
+        plan: None,
+    });
+    byok.provider_keys
+        .insert("anthropic".to_owned(), SecretString::from("their-key"));
+    let app = llm_router(state.clone()).layer(axum::Extension(byok));
+    for _ in 0..8 {
+        let response = app
+            .clone()
+            .oneshot(messages_request(rich_body("anthropic/claude-test", false)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert!(state.inner.health.is_available("anthropic"));
+
+    let managed = llm_router(state.clone()).layer(axum::Extension(managed_context()));
+    for _ in 0..4 {
+        managed
+            .clone()
+            .oneshot(messages_request(rich_body("anthropic/claude-test", false)))
+            .await
+            .unwrap();
+    }
+    assert!(!state.inner.health.is_available("anthropic"));
 }
 
 fn body_with(extra: &str) -> String {

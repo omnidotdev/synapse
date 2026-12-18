@@ -29,35 +29,43 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// and gateway headers stay behind
 pub const PASSTHROUGH_REQUEST_HEADERS: [&str; 2] = ["anthropic-version", "anthropic-beta"];
 
-/// Beta flags a managed request may carry: features the gateway can meter
-/// at the token rates it already prices (prompt caching, tool streaming,
-/// interleaved thinking, server side fallback, effort and output settings).
-/// Any other flag (the long context premium, server tools, files, MCP) is
-/// dropped from a managed request, since it could be billed upstream at a
-/// rate the gateway does not charge. A BYOK request forwards every flag
-const MANAGED_BETA_PREFIXES: [&str; 8] = [
-    "prompt-caching-",
-    "extended-cache-ttl-",
-    "fine-grained-tool-streaming-",
-    "eager-input-streaming-",
-    "interleaved-thinking-",
-    "server-side-fallback-",
-    "effort-",
-    "token-efficient-tools-",
+/// Beta flags that change the price of a request or enable a feature the
+/// gateway does not bill (the long context premium, fast mode, files,
+/// code execution, MCP, skills). A managed request carrying one is refused;
+/// a BYOK request forwards any flag
+const UNBILLABLE_BETA_PREFIXES: [&str; 6] = [
+    "context-1m",
+    "files-api",
+    "code-execution",
+    "mcp-client",
+    "fast-mode",
+    "skills",
 ];
 
-/// The `anthropic-beta` flags to send: all of the caller's for BYOK, only
-/// the meterable ones for a managed request
-fn beta_flags(headers: &http::HeaderMap, managed: bool) -> Option<String> {
-    let flags: Vec<&str> = headers
+/// The first beta flag the caller sent that a managed key cannot be billed for
+pub fn unbillable_beta(headers: &http::HeaderMap) -> Option<String> {
+    flags(headers)
+        .into_iter()
+        .find(|flag| UNBILLABLE_BETA_PREFIXES.iter().any(|prefix| flag.starts_with(prefix)))
+        .map(str::to_owned)
+}
+
+/// Every flag in the caller's `anthropic-beta` headers
+fn flags(headers: &http::HeaderMap) -> Vec<&str> {
+    headers
         .get_all("anthropic-beta")
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .map(str::trim)
         .filter(|flag| !flag.is_empty())
-        .filter(|flag| !managed || MANAGED_BETA_PREFIXES.iter().any(|prefix| flag.starts_with(prefix)))
-        .collect();
+        .collect()
+}
+
+/// The `anthropic-beta` flags to send: the caller's, joined (a managed
+/// request carrying an unbillable one was refused before this)
+fn beta_flags(headers: &http::HeaderMap) -> Option<String> {
+    let flags = flags(headers);
     (!flags.is_empty()).then(|| flags.join(","))
 }
 
@@ -141,11 +149,7 @@ impl AnthropicProvider {
                     .cloned()
                     .unwrap_or_else(|| http::HeaderValue::from_static(ANTHROPIC_VERSION)),
             );
-        let managed = context
-            .billing_identity
-            .as_ref()
-            .is_some_and(|identity| identity.mode == synapse_core::BillingMode::Managed);
-        if let Some(flags) = beta_flags(caller_headers, managed) {
+        if let Some(flags) = beta_flags(caller_headers) {
             builder = builder.header("anthropic-beta", flags);
         }
         builder = builder.headers(extra_headers).body(body);
@@ -316,27 +320,35 @@ mod tests {
     }
 
     #[test]
-    fn a_byok_request_forwards_every_beta_flag() {
+    fn every_beta_flag_is_forwarded() {
         let headers = headers(&[
             "prompt-caching-2024-07-31, context-1m-2025-08-07",
             "files-api-2025-04-14",
         ]);
         assert_eq!(
-            beta_flags(&headers, false).as_deref(),
+            beta_flags(&headers).as_deref(),
             Some("prompt-caching-2024-07-31,context-1m-2025-08-07,files-api-2025-04-14")
         );
     }
 
     #[test]
-    fn a_managed_request_keeps_only_meterable_beta_flags() {
-        let headers = headers(&[
-            "prompt-caching-2024-07-31, context-1m-2025-08-07",
-            "interleaved-thinking-2025-05-14",
+    fn betas_that_change_the_price_are_unbillable() {
+        for flag in [
+            "context-1m-2025-08-07",
+            "files-api-2025-04-14",
+            "code-execution-2025-05-22",
+            "mcp-client-2025-04-04",
+            "fast-mode-2026-02-01",
+            "skills-2025-10-02",
+        ] {
+            let headers = headers(&["prompt-caching-2024-07-31", flag]);
+            assert_eq!(unbillable_beta(&headers).as_deref(), Some(flag));
+        }
+        let fine = headers(&[
+            "context-management-2025-06-27, structured-outputs-2025-11-13",
+            "advanced-tool-use-2025-11-20,computer-use-2025-01-24,output-128k-2025-02-19",
+            "web-fetch-2025-09-10,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14",
         ]);
-        assert_eq!(
-            beta_flags(&headers, true).as_deref(),
-            Some("prompt-caching-2024-07-31,interleaved-thinking-2025-05-14")
-        );
-        assert_eq!(beta_flags(&self::headers(&["context-1m-2025-08-07"]), true), None);
+        assert_eq!(unbillable_beta(&fine), None);
     }
 }

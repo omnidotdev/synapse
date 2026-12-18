@@ -53,6 +53,13 @@ const DEFAULT_RETRY_WAIT: Duration = Duration::from_millis(500);
 /// request itself or plain overload, which say nothing about Omni's account
 const RELAYED_MANAGED_STATUSES: [u16; 5] = [400, 413, 422, 429, 529];
 
+/// Upstream `error.type` values that are about Omni's account, not the request
+const ACCOUNT_ERROR_TYPES: [&str; 3] = ["authentication_error", "permission_error", "billing_error"];
+
+/// Web searches a request that sets no `max_uses` is assumed to run, for the
+/// spend hold
+const DEFAULT_WEB_SEARCH_USES: u32 = 10;
+
 /// `service_tier` request values served at the standard price
 const STANDARD_SERVICE_TIERS: [&str; 2] = ["auto", "standard_only"];
 
@@ -117,6 +124,10 @@ pub struct RequestFeatures {
     pub service_tier: Option<String>,
     /// The `speed` the body asks for
     pub speed: Option<String>,
+    /// The `inference_geo` the body asks for
+    pub inference_geo: Option<String>,
+    /// Most web searches the body allows across its web search tools
+    pub web_search_max_uses: u32,
 }
 
 impl RequestFeatures {
@@ -126,6 +137,7 @@ impl RequestFeatures {
         let mut features = Self {
             service_tier: text("service_tier"),
             speed: text("speed"),
+            inference_geo: text("inference_geo"),
             ..Self::default()
         };
         if body
@@ -144,6 +156,11 @@ impl RequestFeatures {
             let kind = tool.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
             if kind.starts_with("web_search") {
                 features.web_search = true;
+                let uses = tool
+                    .get("max_uses")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(DEFAULT_WEB_SEARCH_USES, |uses| u32::try_from(uses).unwrap_or(u32::MAX));
+                features.web_search_max_uses = features.web_search_max_uses.saturating_add(uses);
             } else if kind.starts_with("code_execution") || kind.starts_with("mcp") {
                 features.unpriced_tool = Some(kind.to_owned());
             }
@@ -173,6 +190,10 @@ impl RequestFeatures {
         }
         if let Some(speed) = self.speed.as_deref().filter(|speed| *speed != "standard") {
             return refuse(&format!("`speed` `{speed}`"));
+        }
+        // Regional inference is priced at a premium
+        if let Some(geo) = self.inference_geo.as_deref().filter(|geo| *geo != "global") {
+            return refuse(&format!("`inference_geo` `{geo}`"));
         }
         Ok(())
     }
@@ -226,13 +247,25 @@ impl LlmState {
         let managed = is_managed(&context);
         if managed {
             features.check_managed(self.inner.web_search_usd.is_some())?;
+            if let Some(beta) = crate::provider::anthropic::unbillable_beta(context.headers()) {
+                return Err(LlmError::InvalidRequest(format!(
+                    "the `{beta}` beta is not available on this key because its usage cannot be billed"
+                )));
+            }
         }
+        // The searches the request may run are held with its tokens
+        let search_hold_usd = if managed {
+            f64::from(features.web_search_max_uses) * self.inner.web_search_usd.unwrap_or(0.0)
+        } else {
+            0.0
+        };
 
         #[cfg(feature = "billing")]
         let held: crate::state::Held = {
             crate::state::bound_managed_output(&mut request, &context);
             let stages = vec![vec![(provider_name.clone(), model_id.clone())]];
-            self.admit_managed(&mut context, &stages, &request).await?
+            self.admit_managed(&mut context, &stages, &request, search_hold_usd)
+                .await?
         };
         #[cfg(not(feature = "billing"))]
         let held: crate::state::Held = ();
@@ -324,6 +357,8 @@ impl Attempt {
                 return Ok(response);
             };
             tracing::info!(provider = %self.served.provider, status = %status, "retrying the upstream once");
+            // The failed first attempt counts too
+            self.record_outcome(false, None);
             retried = true;
             tokio::time::sleep(wait).await;
         }
@@ -332,6 +367,12 @@ impl Attempt {
     /// Record the attempt on the provider's health and the routing feedback
     fn record_outcome(&self, success: bool, usage: Option<&Usage>) {
         let inner = &self.state.inner;
+        // Health and routing feedback are shared by every caller of the
+        // provider, so only Omni's own traffic can mark it failing: a BYOK
+        // caller's bad key or rate limit is theirs alone
+        if !success && !self.managed {
+            return;
+        }
         if success {
             inner.health.record_success(&self.served.provider);
         } else {
@@ -523,8 +564,15 @@ fn is_account_problem(status: http::StatusCode, body: &[u8]) -> bool {
     if matches!(status.as_u16(), 401..=403) {
         return true;
     }
-    let text = String::from_utf8_lossy(&body[..body.len().min(2048)]).to_ascii_lowercase();
-    text.contains("credit balance") || text.contains("billing") || text.contains("api key")
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|body| {
+            body.get("error")?
+                .get("type")?
+                .as_str()
+                .map(|kind| ACCOUNT_ERROR_TYPES.contains(&kind))
+        })
+        .unwrap_or(false)
 }
 
 /// How long to wait before the one retry, `None` when the upstream asks for
@@ -632,7 +680,9 @@ impl WireUsage {
         let premium = usage.get("service_tier").and_then(serde_json::Value::as_str) == Some("priority")
             || usage.get("speed").and_then(serde_json::Value::as_str) == Some("fast");
         if premium {
-            tracing::warn!("upstream applied a premium tier, billing it at the standard rate");
+            tracing::error!(
+                "upstream applied a premium tier to a request that should not have it, billing it at the standard rate"
+            );
         }
         self.input = field("input_tokens").or(self.input);
         self.output = field("output_tokens").or(self.output);
@@ -689,6 +739,8 @@ struct UsageScanner {
     usage: WireUsage,
     /// Whether the final `message_delta` usage arrived
     final_reported: bool,
+    /// Web searches started so far, for a stream cut before its final usage
+    searches_started: u32,
     /// Text, thinking, and tool input streamed so far, for a stream that ends
     /// before its final usage
     output_chars: usize,
@@ -723,7 +775,7 @@ impl UsageScanner {
         };
         let carries = |needle: &[u8]| data.windows(needle.len()).any(|window| window == needle);
         // Only the events that carry usage or streamed output are parsed
-        if !carries(b"\"usage\"") && !carries(b"\"content_block_delta\"") {
+        if !carries(b"\"usage\"") && !carries(b"\"content_block_delta\"") && !carries(b"\"server_tool_use\"") {
             return;
         }
         let Ok(event) = serde_json::from_slice::<serde_json::Value>(data.trim_ascii()) else {
@@ -739,6 +791,17 @@ impl UsageScanner {
                 if let Some(usage) = event.get("usage") {
                     self.usage.merge(usage);
                     self.final_reported = true;
+                }
+            }
+            Some("content_block_start") => {
+                let block = event.get("content_block");
+                let text = |field: &str| {
+                    block
+                        .and_then(|block| block.get(field))
+                        .and_then(serde_json::Value::as_str)
+                };
+                if text("type") == Some("server_tool_use") && text("name") == Some("web_search") {
+                    self.searches_started = self.searches_started.saturating_add(1);
                 }
             }
             Some("content_block_delta") => {
@@ -761,6 +824,7 @@ impl UsageScanner {
         let mut wire = self.usage;
         if !self.final_reported {
             wire.output = Some(wire.output.unwrap_or(0).max(streamed));
+            wire.web_search = Some(wire.web_search.unwrap_or(0).max(self.searches_started));
         }
         usage_of(&wire, prompt_estimate, 0)
     }
@@ -1008,18 +1072,35 @@ mod tests {
     }
 
     #[test]
-    fn upstream_account_problems_are_told_from_request_errors() {
+    fn upstream_account_problems_are_told_by_status_and_error_type() {
         let status = |code: u16| http::StatusCode::from_u16(code).unwrap();
         assert!(is_account_problem(status(401), b"{}"));
         assert!(is_account_problem(status(403), b"{}"));
         assert!(is_account_problem(
             status(400),
-            br#"{"error":{"message":"Your credit balance is too low"}}"#
+            br#"{"type":"error","error":{"type":"billing_error","message":"x"}}"#
         ));
+        // The message is never sniffed
         assert!(!is_account_problem(
             status(400),
-            br#"{"error":{"message":"max_tokens is too large"}}"#
+            br#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low"}}"#
         ));
+        assert!(!is_account_problem(status(400), b"not json"));
+    }
+
+    #[test]
+    fn a_stream_cut_before_its_final_usage_counts_the_searches_it_started() {
+        let mut scanner = UsageScanner::default();
+        scanner.push(
+            b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        );
+        for _ in 0..2 {
+            scanner.push(b"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"s\",\"name\":\"web_search\",\"input\":{}}}\n\n");
+        }
+        assert_eq!(scanner.billable(0).web_search_requests, 2);
+        // Once the final usage reports its own count, that wins
+        scanner.push(b"data: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":5,\"server_tool_use\":{\"web_search_requests\":1}}}\n\n");
+        assert_eq!(scanner.billable(0).web_search_requests, 1);
     }
 
     #[test]

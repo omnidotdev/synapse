@@ -143,7 +143,7 @@ impl LlmState {
         let held: Held = {
             bound_managed_output(&mut request, &context);
             let stages = self.serving_candidates(&context, &provider_name, &model_id, explicit_provider, false);
-            self.admit_managed(&mut context, &stages, &request).await?
+            self.admit_managed(&mut context, &stages, &request, 0.0).await?
         };
         #[cfg(not(feature = "billing"))]
         let held: Held = ();
@@ -439,7 +439,7 @@ impl LlmState {
         let held: Held = {
             bound_managed_output(&mut request, &context);
             let stages = self.serving_candidates(&context, &provider_name, &model_id, explicit_provider, cascade);
-            self.admit_managed(&mut context, &stages, &request).await?
+            self.admit_managed(&mut context, &stages, &request, 0.0).await?
         };
         #[cfg(not(feature = "billing"))]
         let held: Held = ();
@@ -2000,6 +2000,7 @@ impl LlmState {
         context: &RequestContext,
         stages: &[Vec<(String, String)>],
         request: &CompletionRequest,
+        extra_upstream_usd: f64,
     ) -> Result<Option<(f64, Served)>, LlmError> {
         let Some(identity) = context.billing_identity.as_ref() else {
             return Ok(None);
@@ -2065,7 +2066,17 @@ impl LlmState {
             })
             .sum();
 
-        Ok(Some((first_attempt + later_attempts, Served::new(basis.0, basis.1))))
+        // Provider-side tool uses the request may make are priced upstream
+        // cost, so they carry the margin too
+        let extra = extra_upstream_usd
+            * self
+                .inner
+                .margins
+                .resolve(Some(&identity.app_id), identity.plan.as_deref(), basis.0);
+        Ok(Some((
+            first_attempt + later_attempts + extra,
+            Served::new(basis.0, basis.1),
+        )))
     }
 
     /// Hold a card-verified free account to its product's free model
@@ -2137,8 +2148,9 @@ impl LlmState {
         context: &mut RequestContext,
         stages: &[Vec<(String, String)>],
         request: &CompletionRequest,
+        extra_upstream_usd: f64,
     ) -> Result<Held, LlmError> {
-        let Some((cost, basis)) = self.estimate_request_cost(context, stages, request)? else {
+        let Some((cost, basis)) = self.estimate_request_cost(context, stages, request, extra_upstream_usd)? else {
             return Ok(None);
         };
         let on_free_model = self.served_only_by_free_model(context, stages);
