@@ -117,6 +117,8 @@ impl UsageTally {
             prompt_tokens,
             completion_tokens,
             total_tokens: prompt_tokens.saturating_add(completion_tokens),
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
             cost: None,
         }
     }
@@ -135,6 +137,8 @@ impl UsageTally {
             prompt_tokens,
             completion_tokens,
             total_tokens: prompt_tokens.saturating_add(completion_tokens),
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
             cost: None,
         }
     }
@@ -252,7 +256,7 @@ impl MeteredStream {
 }
 
 /// Run a settlement on the current runtime
-fn spawn(settling: Settling) -> Option<tokio::task::JoinHandle<()>> {
+pub fn spawn(settling: Settling) -> Option<tokio::task::JoinHandle<()>> {
     let handle = tokio::runtime::Handle::try_current().ok();
     if handle.is_none() {
         tracing::error!("no async runtime to settle a stream; its hold is charged on expiry");
@@ -337,6 +341,8 @@ mod tests {
             prompt_tokens,
             completion_tokens,
             total_tokens: prompt_tokens + completion_tokens,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
             cost: None,
         })
     }

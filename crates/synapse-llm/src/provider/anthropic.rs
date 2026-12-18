@@ -23,6 +23,12 @@ const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
 /// Anthropic API version header value
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// Request headers a passthrough forwards from the caller to Anthropic
+///
+/// Nothing else the caller sends reaches the upstream: its own auth, cookies,
+/// and gateway headers stay behind
+pub const PASSTHROUGH_REQUEST_HEADERS: [&str; 2] = ["anthropic-version", "anthropic-beta"];
+
 /// Anthropic Messages API provider
 pub struct AnthropicProvider {
     name: String,
@@ -73,6 +79,51 @@ impl AnthropicProvider {
             .map(|k| k.expose_secret().to_owned())
     }
 
+    /// Forward a raw Anthropic Messages request body to the upstream, unchanged
+    ///
+    /// Sends `body` as-is with the whitelisted caller headers
+    /// ([`PASSTHROUGH_REQUEST_HEADERS`], the API version defaulting to the
+    /// gateway's), the provider's configured header rules, and the key the
+    /// gateway resolved for the request. Answers the upstream response of any
+    /// status, so the caller decides what to do with it
+    ///
+    /// # Errors
+    ///
+    /// Returns `LlmError::Upstream` when the upstream cannot be reached
+    pub async fn forward_messages(
+        &self,
+        body: bytes::Bytes,
+        context: &RequestContext,
+    ) -> Result<reqwest::Response, LlmError> {
+        let caller_headers = context.headers();
+        let extra_headers = apply_header_rules(caller_headers, &self.header_rules);
+
+        let mut builder = self
+            .client
+            .post(self.messages_url())
+            .header("content-type", "application/json")
+            .header(
+                "anthropic-version",
+                caller_headers
+                    .get("anthropic-version")
+                    .cloned()
+                    .unwrap_or_else(|| http::HeaderValue::from_static(ANTHROPIC_VERSION)),
+            );
+        for beta in caller_headers.get_all("anthropic-beta") {
+            builder = builder.header("anthropic-beta", beta);
+        }
+        builder = builder.headers(extra_headers).body(body);
+
+        if let Some(key) = self.resolve_api_key(context) {
+            builder = builder.header("x-api-key", key);
+        }
+
+        builder.send().await.map_err(|e| {
+            tracing::error!(provider = %self.name, error = %e, "upstream passthrough request failed");
+            LlmError::Upstream(e.to_string())
+        })
+    }
+
     /// Build the messages endpoint URL
     fn messages_url(&self) -> String {
         let base = self.base_url.as_str().trim_end_matches('/');
@@ -84,6 +135,10 @@ impl AnthropicProvider {
 impl Provider for AnthropicProvider {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn as_anthropic(&self) -> Option<&AnthropicProvider> {
+        Some(self)
     }
 
     fn capabilities(&self) -> ProviderCapabilities {

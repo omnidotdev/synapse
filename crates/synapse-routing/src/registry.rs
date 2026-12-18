@@ -7,6 +7,12 @@ use synapse_config::{LongContextPricing, ModelProfileConfig};
 
 use crate::analysis::RequiredCapabilities;
 
+/// Cache write price as a multiple of the input price (5 minute cache)
+pub const CACHE_WRITE_RATIO: f64 = 1.25;
+
+/// Cache read price as a multiple of the input price
+pub const CACHE_READ_RATIO: f64 = 0.1;
+
 /// Runtime model profile with observed metrics
 #[derive(Debug, Clone)]
 pub struct ModelProfile {
@@ -47,15 +53,38 @@ impl ModelProfile {
     /// A prompt above the long-context threshold prices every token of the
     /// request at the long-context rate, as the provider bills it
     pub fn estimate_cost(&self, input_tokens: usize, output_tokens: usize) -> f64 {
+        self.estimate_cost_with_cache(input_tokens, output_tokens, 0, 0)
+    }
+
+    /// Estimate the cost of a request that also wrote and read the provider's
+    /// prompt cache
+    ///
+    /// `input_tokens` are the uncached input tokens. Cache writes are billed
+    /// at [`CACHE_WRITE_RATIO`] and cache reads at [`CACHE_READ_RATIO`] of the
+    /// input rate (Anthropic's standard prompt caching ratios). The
+    /// long-context threshold applies to the whole prompt, cached tokens
+    /// included
+    pub fn estimate_cost_with_cache(
+        &self,
+        input_tokens: usize,
+        output_tokens: usize,
+        cache_write_tokens: usize,
+        cache_read_tokens: usize,
+    ) -> f64 {
+        let prompt_tokens = input_tokens
+            .saturating_add(cache_write_tokens)
+            .saturating_add(cache_read_tokens);
         let (input_rate, output_rate) = match &self.long_context_pricing {
-            Some(tier) if input_tokens > tier.above_input_tokens as usize => {
+            Some(tier) if prompt_tokens > tier.above_input_tokens as usize => {
                 (tier.input_per_mtok, tier.output_per_mtok)
             }
             _ => (self.input_per_mtok, self.output_per_mtok),
         };
-        let input_cost = (input_tokens as f64 / 1_000_000.0) * input_rate;
-        let output_cost = (output_tokens as f64 / 1_000_000.0) * output_rate;
-        input_cost + output_cost
+        let per_mtok = |tokens: usize, rate: f64| (tokens as f64 / 1_000_000.0) * rate;
+        per_mtok(input_tokens, input_rate)
+            + per_mtok(cache_write_tokens, input_rate * CACHE_WRITE_RATIO)
+            + per_mtok(cache_read_tokens, input_rate * CACHE_READ_RATIO)
+            + per_mtok(output_tokens, output_rate)
     }
 }
 
@@ -245,6 +274,22 @@ mod tests {
         assert!((profile.estimate_cost(100_000, 1_000_000) - 0.51).abs() < 1e-9);
         // Above it: every token at the long rate (0.2M * 0.50 + 1M * 2.50)
         assert!((profile.estimate_cost(200_000, 1_000_000) - 2.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cache_tokens_are_priced_at_their_ratios_of_the_input_rate() {
+        let registry = ModelRegistry::from_config(&test_profiles());
+        let profile = registry.find("openai", "gpt-4o-mini").unwrap();
+        let input = profile.input_per_mtok;
+        let output = profile.output_per_mtok;
+
+        // 1M uncached, 1M written, 1M read, 1M output
+        let cost = profile.estimate_cost_with_cache(1_000_000, 1_000_000, 1_000_000, 1_000_000);
+        let expected = input.mul_add(1.0 + 1.25 + 0.1, output);
+        assert!((cost - expected).abs() < 1e-9);
+
+        // No cache tokens prices exactly like the plain estimate
+        assert!((profile.estimate_cost_with_cache(10, 20, 0, 0) - profile.estimate_cost(10, 20)).abs() < 1e-12);
     }
 
     #[test]

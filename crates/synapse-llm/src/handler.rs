@@ -2,6 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -12,6 +13,7 @@ use synapse_core::RequestContext;
 use crate::charge::{CHARGE_ID_HEADER, ChargeLedger};
 use crate::convert;
 use crate::error::LlmError;
+use crate::passthrough::{PassthroughBody, PassthroughResponse};
 use crate::protocol::anthropic::{AnthropicRequest, AnthropicResponse};
 use crate::protocol::openai::{
     OpenAiModel, OpenAiModelList, OpenAiRequest, OpenAiResponse, SynapseCreditsPerMtok, SynapseModelInfo,
@@ -229,19 +231,71 @@ fn error_to_openai_response(error: LlmError) -> Response {
 // -- Anthropic-compatible handler --
 
 /// Handle `POST /v1/messages`
+///
+/// A request that resolves to an Anthropic upstream is forwarded verbatim and
+/// its response relayed unchanged (see [`crate::passthrough`]); any other
+/// upstream is served through the internal request type
 async fn anthropic_messages(
     State(state): State<LlmState>,
     axum::Extension(context): axum::Extension<RequestContext>,
-    Json(wire_request): Json<AnthropicRequest>,
+    body: Bytes,
 ) -> Response {
-    let is_stream = wire_request.stream.unwrap_or(false);
+    let mut value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return error_to_anthropic_response(LlmError::InvalidRequest("request body is not valid JSON".to_owned()));
+        }
+    };
+    let is_stream = value
+        .get("stream")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let max_tokens = value
+        .get("max_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|tokens| u32::try_from(tokens).ok());
+    let Some(model) = value
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+    else {
+        return error_to_anthropic_response(LlmError::InvalidRequest("model is required".to_owned()));
+    };
 
-    if wire_request.messages.is_empty() {
-        return error_to_anthropic_response(LlmError::InvalidRequest("messages array cannot be empty".to_owned()));
+    // The typed request is the gateway's reading of the body, for routing,
+    // the spend estimate, and translation. `system` may be an array of
+    // blocks: it is read as its text here, while the forwarded body keeps it
+    flatten_system(&mut value);
+    let (internal_request, unreadable) = match serde_json::from_value::<AnthropicRequest>(value) {
+        Ok(wire_request) => {
+            if wire_request.messages.is_empty() {
+                return error_to_anthropic_response(LlmError::InvalidRequest(
+                    "messages array cannot be empty".to_owned(),
+                ));
+            }
+            (CompletionRequest::from(wire_request), None)
+        }
+        // A body only a native Anthropic upstream understands is still
+        // forwarded; its size stands in for its content in the spend estimate
+        Err(e) => (
+            opaque_request(&model, is_stream, max_tokens, &body),
+            Some(e.to_string()),
+        ),
+    };
+
+    let (context, charges) = with_charge_ledger(context);
+
+    match state.anthropic_passthrough(&body, &internal_request, &context).await {
+        Ok(Some(passthrough)) => {
+            return with_charge_header(passthrough_response(passthrough), &charges);
+        }
+        Ok(None) => {}
+        Err(e) => return with_charge_header(error_to_anthropic_response(e), &charges),
     }
 
-    let internal_request: CompletionRequest = wire_request.into();
-    let (context, charges) = with_charge_ledger(context);
+    if let Some(reason) = unreadable {
+        return error_to_anthropic_response(LlmError::InvalidRequest(format!("invalid request body: {reason}")));
+    }
 
     let response = if is_stream {
         match state.complete_stream(internal_request, context).await {
@@ -261,6 +315,59 @@ async fn anthropic_messages(
         }
     };
     with_charge_header(response, &charges)
+}
+
+/// Read an array `system` as its text blocks joined, the form the typed
+/// request carries
+fn flatten_system(value: &mut serde_json::Value) {
+    let Some(system) = value.get_mut("system") else {
+        return;
+    };
+    let Some(blocks) = system.as_array() else {
+        return;
+    };
+    let text = blocks
+        .iter()
+        .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    *system = serde_json::Value::String(text);
+}
+
+/// A request standing in for a body the typed request cannot read: its model,
+/// stream flag, output limit, and text as one message
+fn opaque_request(model: &str, stream: bool, max_tokens: Option<u32>, body: &Bytes) -> CompletionRequest {
+    CompletionRequest {
+        model: model.to_owned(),
+        messages: vec![crate::types::Message {
+            role: crate::types::Role::User,
+            content: crate::types::Content::Text(String::from_utf8_lossy(body).into_owned()),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            is_error: false,
+        }],
+        params: crate::types::CompletionParams {
+            max_tokens,
+            ..crate::types::CompletionParams::default()
+        },
+        tools: None,
+        tool_choice: None,
+        stream,
+    }
+}
+
+/// Build the response for a relayed Anthropic response
+fn passthrough_response(passthrough: PassthroughResponse) -> Response {
+    let cost = passthrough.cost;
+    let body = match passthrough.body {
+        PassthroughBody::Bytes(bytes) => Body::from(bytes),
+        PassthroughBody::Stream(stream) => Body::from_stream(stream),
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = passthrough.status;
+    *response.headers_mut() = passthrough.headers;
+    with_cost_headers(response, cost)
 }
 
 /// Name of the SSE event carrying an Anthropic-format stream's charge ids

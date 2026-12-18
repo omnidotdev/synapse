@@ -23,12 +23,30 @@ pub struct Usage {
     pub prompt_tokens: u32,
     /// Tokens generated in the completion
     pub completion_tokens: u32,
-    /// Total tokens (prompt + completion)
+    /// Total tokens (prompt + completion + cache tokens)
     pub total_tokens: u32,
+    /// Prompt tokens written to the provider's prompt cache, billed on top
+    /// of `prompt_tokens` (Anthropic `cache_creation_input_tokens`)
+    #[serde(default)]
+    pub cache_write_tokens: u32,
+    /// Prompt tokens read from the provider's prompt cache, billed on top of
+    /// `prompt_tokens` (Anthropic `cache_read_input_tokens`)
+    #[serde(default)]
+    pub cache_read_tokens: u32,
     /// What the request cost, set by the gateway once it is billed. Never
     /// stored in the response cache: a cache hit is costed afresh
     #[serde(skip)]
     pub cost: Option<RequestCost>,
+}
+
+impl Usage {
+    /// Every prompt token the request processed, cached or not
+    #[must_use]
+    pub const fn prompt_total(&self) -> u32 {
+        self.prompt_tokens
+            .saturating_add(self.cache_write_tokens)
+            .saturating_add(self.cache_read_tokens)
+    }
 }
 
 /// What a request cost the caller, reported back on its usage

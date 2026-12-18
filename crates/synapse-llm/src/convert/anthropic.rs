@@ -575,6 +575,8 @@ impl From<AnthropicResponse> for CompletionResponse {
                 prompt_tokens: resp.usage.input_tokens,
                 completion_tokens: resp.usage.output_tokens,
                 total_tokens: resp.usage.input_tokens + resp.usage.output_tokens,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
                 cost: None,
             }),
         }
@@ -778,6 +780,8 @@ impl AnthropicStreamState {
                         prompt_tokens: input_tokens,
                         completion_tokens: usage.output_tokens,
                         total_tokens: input_tokens + usage.output_tokens,
+                        cache_write_tokens: 0,
+                        cache_read_tokens: 0,
                         cost: None,
                     }));
                 }

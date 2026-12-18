@@ -67,6 +67,12 @@ curl http://localhost:6000/v1/chat/completions \
 
 Works with existing OpenAI and Anthropic SDKs, just point `base_url` at your Synapse instance.
 
+### Anthropic passthrough
+
+`POST /v1/messages` is a native passthrough when the model resolves to an Anthropic upstream. The request body is forwarded unchanged (only `model` is rewritten, and only when routing resolved a different upstream model id) with the `anthropic-version` and `anthropic-beta` request headers, and the response is returned unchanged, SSE bytes included. Prompt caching (`cache_control`, array `system`), extended thinking, `output_config`, `fallbacks`, tool fields such as `strict` and `eager_input_streaming`, and beta features all reach Anthropic as sent. No other client header is forwarded, and the upstream key is always the managed or BYOK key Synapse resolved for the request.
+
+Auth, rate limits, guardrails, model routing, and telemetry apply as usual. Usage is read from the upstream response and metered like any other request, with cache writes (`cache_creation_input_tokens`) priced at 1.25x and cache reads (`cache_read_input_tokens`) at 0.1x the model's input rate. Upstream errors (400, 429, 529, and so on) are returned with their status and body. A passthrough request makes one attempt and is not failed over, and it bypasses the opt-in response cache. A request that resolves to any other provider is translated to that provider's API as before.
+
 ## Development
 
 ### Prerequisites

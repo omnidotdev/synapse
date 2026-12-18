@@ -46,6 +46,14 @@ pub trait Provider: Send + Sync {
         true
     }
 
+    /// The native Anthropic provider, when this is one
+    ///
+    /// Lets the gateway forward an Anthropic Messages request to it verbatim
+    /// instead of translating it
+    fn as_anthropic(&self) -> Option<&anthropic::AnthropicProvider> {
+        None
+    }
+
     /// Send a non-streaming completion request
     async fn complete(
         &self,
