@@ -84,6 +84,8 @@ pub(crate) struct LlmStateInner {
     pub(crate) managed_keys: HashMap<String, SecretString>,
     /// Markup applied to upstream cost for managed usage
     pub(crate) margins: MarginPolicy,
+    /// Price of one web search request, when the gateway bills it
+    pub(crate) web_search_usd: Option<f64>,
     /// Chat models each product-scoped key may use
     pub(crate) product_policies: ProductPolicies,
     /// Routing strategies per product with a policy, configured with only the
@@ -128,12 +130,7 @@ impl LlmState {
         #[cfg_attr(not(feature = "billing"), allow(unused_mut))] mut request: CompletionRequest,
         mut context: RequestContext,
     ) -> Result<CompletionResponse, LlmError> {
-        // A card-verified free account is served the product's free model
-        #[cfg(feature = "billing")]
-        self.hold_free_allowance_to_free_model(&mut request, &context).await;
-
-        let (provider_name, model_id, provider, explicit_provider) =
-            self.resolve_provider(&request.model, &request, &context).await?;
+        let (provider_name, model_id, provider, explicit_provider) = self.resolve_for(&mut request, &context).await?;
 
         // Resolve API key based on billing mode
         self.resolve_api_key_for_request(&mut context, &provider_name)?;
@@ -267,6 +264,7 @@ impl LlmState {
                 usage,
                 &self.inner.model_registry,
                 &self.inner.margins,
+                self.inner.web_search_usd,
             );
         }
 
@@ -333,6 +331,7 @@ impl LlmState {
                     provider_name,
                     model_id,
                     usage,
+                    self.inner.web_search_usd,
                 )
             };
             priced(provider_name, model_id).or_else(|| {
@@ -423,13 +422,8 @@ impl LlmState {
         #[cfg_attr(not(feature = "billing"), allow(unused_mut))] mut request: CompletionRequest,
         mut context: RequestContext,
     ) -> Result<(String, EventStream), LlmError> {
-        // A card-verified free account is served the product's free model
-        #[cfg(feature = "billing")]
-        self.hold_free_allowance_to_free_model(&mut request, &context).await;
-
+        let (provider_name, model_id, provider, explicit_provider) = self.resolve_for(&mut request, &context).await?;
         let original_model = request.model.clone();
-        let (provider_name, model_id, provider, explicit_provider) =
-            self.resolve_provider(&request.model, &request, &context).await?;
 
         // Resolve API key based on billing mode
         self.resolve_api_key_for_request(&mut context, &provider_name)?;
@@ -543,6 +537,7 @@ impl LlmState {
                         &usage,
                         &inner.model_registry,
                         &inner.margins,
+                        inner.web_search_usd,
                     );
                 }
             }
@@ -614,6 +609,7 @@ impl LlmState {
         let health = ProviderHealthTracker::new(config.failover.circuit_breaker.clone());
         let failover = config.failover.clone();
         let routing_config = config.routing.clone();
+        let web_search_usd = config.server_tools.web_search_usd_per_request;
         let model_registry = ModelRegistry::from_config(&config.routing.models);
         let strategy_registry = StrategyRegistry::from_config(&config.routing);
         let router = ModelRouter::new(&config);
@@ -634,6 +630,7 @@ impl LlmState {
                 feedback,
                 managed_keys: HashMap::new(),
                 margins: MarginPolicy::default(),
+                web_search_usd,
                 product_policies: ProductPolicies::default(),
                 product_strategies: HashMap::new(),
                 #[cfg(feature = "billing")]
@@ -829,6 +826,30 @@ impl LlmState {
             Arc::clone(provider),
             true,
         ))
+    }
+
+    /// Hold a free account to its free model and resolve the request's
+    /// provider, unless the request was already through both (a passthrough
+    /// attempt that fell through to translation)
+    async fn resolve_for(
+        &self,
+        #[cfg_attr(not(feature = "billing"), allow(unused_mut))] request: &mut CompletionRequest,
+        context: &RequestContext,
+    ) -> Result<(String, String, Arc<dyn Provider>, bool), LlmError> {
+        if let Some(pre) = context.parts.extensions.get::<crate::passthrough::PreResolved>() {
+            return Ok((
+                pre.provider_name.clone(),
+                pre.model_id.clone(),
+                Arc::clone(&pre.provider),
+                pre.explicit_provider,
+            ));
+        }
+
+        // A card-verified free account is served the product's free model
+        #[cfg(feature = "billing")]
+        self.hold_free_allowance_to_free_model(request, context).await;
+
+        self.resolve_provider(&request.model, request, context).await
     }
 
     /// Resolve a model name and get the corresponding provider
@@ -1885,6 +1906,18 @@ fn cache_scope(context: &RequestContext) -> Option<synapse_cache::CacheScope> {
     )
 }
 
+/// What the provider charged for one attempt: its tokens (cache reads and
+/// writes at their own rates) and its priced tool uses
+#[cfg(feature = "billing")]
+fn upstream_cost(profile: &synapse_routing::ModelProfile, usage: &Usage, web_search_usd: Option<f64>) -> f64 {
+    let tokens = profile.estimate_cost_with_cache(
+        usage.prompt_tokens as usize,
+        usage.completion_tokens as usize,
+        usage.cache(),
+    );
+    f64::from(usage.web_search_requests).mul_add(web_search_usd.unwrap_or(0.0), tokens)
+}
+
 /// What one served attempt cost the caller: the retail charge (rounded up to
 /// the ledger precision, exactly as it is deducted) and the upstream cost
 #[cfg(feature = "billing")]
@@ -1895,18 +1928,14 @@ fn attempt_cost(
     provider_name: &str,
     model_id: &str,
     usage: &Usage,
+    web_search_usd: Option<f64>,
 ) -> Option<RequestCost> {
     let identity = context.billing_identity.as_ref()?;
     if identity.mode != synapse_core::BillingMode::Managed {
         return Some(RequestCost::default());
     }
     let profile = registry.find(provider_name, model_id)?;
-    let upstream = profile.estimate_cost_with_cache(
-        usage.prompt_tokens as usize,
-        usage.completion_tokens as usize,
-        usage.cache_write_tokens as usize,
-        usage.cache_read_tokens as usize,
-    );
+    let upstream = upstream_cost(profile, usage, web_search_usd);
     let margin = margins.resolve(Some(&identity.app_id), identity.plan.as_deref(), provider_name);
     Some(RequestCost::new(
         synapse_billing::round_up_to_ledger_precision(upstream * margin),
@@ -2224,6 +2253,7 @@ impl LlmState {
 
 /// Dispatch a usage event to the billing recorder
 #[cfg(feature = "billing")]
+#[allow(clippy::too_many_arguments)]
 fn dispatch_usage_event(
     recorder: &synapse_billing::UsageRecorder,
     context: &RequestContext,
@@ -2232,6 +2262,7 @@ fn dispatch_usage_event(
     usage: &Usage,
     model_registry: &ModelRegistry,
     margins: &MarginPolicy,
+    web_search_usd: Option<f64>,
 ) {
     let Some(ref identity) = context.billing_identity else {
         return;
@@ -2249,12 +2280,7 @@ fn dispatch_usage_event(
     } else {
         let plan = identity.plan.as_deref();
         model_registry.find(provider_name, model_id).map_or(0.0, |profile| {
-            let base = profile.estimate_cost_with_cache(
-                usage.prompt_tokens as usize,
-                usage.completion_tokens as usize,
-                usage.cache_write_tokens as usize,
-                usage.cache_read_tokens as usize,
-            );
+            let base = upstream_cost(profile, usage, web_search_usd);
             let margin = margins.resolve(Some(&identity.app_id), plan, provider_name);
             base * margin
         })
@@ -2388,6 +2414,8 @@ mod tests {
             total_tokens: 1500,
             cache_write_tokens: 0,
             cache_read_tokens: 0,
+            cache_write_1h_tokens: 0,
+            web_search_requests: 0,
             cost: None,
         };
 
@@ -2414,6 +2442,8 @@ mod tests {
             total_tokens: 1500,
             cache_write_tokens: 0,
             cache_read_tokens: 0,
+            cache_write_1h_tokens: 0,
+            web_search_requests: 0,
             cost: None,
         };
 

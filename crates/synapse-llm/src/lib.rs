@@ -50,7 +50,7 @@ pub mod types;
 pub use error::LlmError;
 #[cfg(feature = "http")]
 pub use handler::llm_router;
-pub use passthrough::{PassthroughBody, PassthroughResponse};
+pub use passthrough::{PassthroughBody, PassthroughOutcome, PassthroughResponse, PreResolved, RequestFeatures};
 pub use provider::{Provider, ProviderCapabilities};
 pub use routing::{ModelRouter, ResolvedModel};
 pub use state::LlmState;

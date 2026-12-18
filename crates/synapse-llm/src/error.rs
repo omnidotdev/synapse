@@ -128,6 +128,9 @@ impl HttpError for LlmError {
         match self {
             Self::BillingUnavailable => BILLING_UNAVAILABLE_MESSAGE.to_owned(),
             Self::Internal(_) => "an internal error occurred".to_owned(),
+            // The detail names upstream hosts and URLs, so it stays in the logs
+            Self::Upstream(_) => "the model provider could not be reached".to_owned(),
+            Self::Streaming(_) => "the response stream was interrupted".to_owned(),
             other => other.to_string(),
         }
     }

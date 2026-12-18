@@ -25,11 +25,11 @@ const MODEL: &str = "claude-test";
 const OPENAI_MODEL: &str = "gpt-test";
 const DEDUCT: &str = "/credits/facet/user/usr_1/holds/settle";
 
-fn provider(provider_type: LlmProviderType, server: &MockServer, model: &str) -> LlmProviderConfig {
+fn provider(provider_type: LlmProviderType, uri: &str, model: &str) -> LlmProviderConfig {
     LlmProviderConfig {
         provider_type,
         api_key: Some(SecretString::from("provider-key")),
-        base_url: Some(format!("{}/v1", server.uri()).parse().unwrap()),
+        base_url: Some(format!("{uri}/v1").parse().unwrap()),
         models: ModelConfig {
             include: vec![format!("^{model}$")],
             ..ModelConfig::default()
@@ -62,16 +62,39 @@ async fn router(
     aether: Option<&MockServer>,
     ctx: RequestContext,
 ) -> axum::Router {
+    router_priced(anthropic, openai, aether, ctx, None).await
+}
+
+/// [`router`] with a price per web search request
+async fn router_priced(
+    anthropic: &MockServer,
+    openai: &MockServer,
+    aether: Option<&MockServer>,
+    ctx: RequestContext,
+    web_search_usd: Option<f64>,
+) -> axum::Router {
+    router_at(&anthropic.uri(), openai, aether, ctx, web_search_usd).await
+}
+
+/// [`router_priced`] over an Anthropic upstream at `anthropic_uri`
+async fn router_at(
+    anthropic_uri: &str,
+    openai: &MockServer,
+    aether: Option<&MockServer>,
+    ctx: RequestContext,
+    web_search_usd: Option<f64>,
+) -> axum::Router {
     let mut config = LlmConfig::default();
     config.providers.insert(
         "anthropic".to_owned(),
-        provider(LlmProviderType::Anthropic, anthropic, MODEL),
+        provider(LlmProviderType::Anthropic, anthropic_uri, MODEL),
     );
     config.providers.insert(
         "mock".to_owned(),
-        provider(LlmProviderType::Openai, openai, OPENAI_MODEL),
+        provider(LlmProviderType::Openai, &openai.uri(), OPENAI_MODEL),
     );
     config.routing.models = vec![profile("anthropic", MODEL), profile("mock", OPENAI_MODEL)];
+    config.server_tools.web_search_usd_per_request = web_search_usd;
 
     let mut state = LlmState::from_config(config).await.unwrap();
     if let Some(aether) = aether {
@@ -369,7 +392,7 @@ async fn upstream_errors_pass_through_with_their_status_and_body() {
                 .and(path("/v1/messages"))
                 .respond_with(
                     ResponseTemplate::new(status)
-                        .insert_header("retry-after", "7")
+                        .insert_header("retry-after", "1")
                         .set_body_raw(body, "application/json"),
                 )
                 .mount(&anthropic)
@@ -384,9 +407,10 @@ async fn upstream_errors_pass_through_with_their_status_and_body() {
 
             assert_eq!(got.as_u16(), status);
             assert_eq!(got_body, body.as_bytes());
-            assert_eq!(headers.get("retry-after").unwrap(), "7");
-            // One attempt: a passthrough never retries or fails over
-            assert_eq!(upstream_requests(&anthropic).await.len(), 1);
+            assert_eq!(headers.get("retry-after").unwrap(), "1");
+            // Overload and rate limits are retried once before the caller sees them
+            let attempts = if status == 400 { 1 } else { 2 };
+            assert_eq!(upstream_requests(&anthropic).await.len(), attempts);
         }
     }
 }
@@ -462,4 +486,339 @@ async fn a_body_that_is_not_json_is_refused() {
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(upstream_requests(&anthropic).await.is_empty());
+}
+
+fn error_body(kind: &str, message: &str) -> String {
+    format!(r#"{{"type":"error","error":{{"type":"{kind}","message":"{message}"}}}}"#)
+}
+
+async fn managed_error(status: u16, body: String) -> (StatusCode, Vec<u8>) {
+    let (anthropic, openai, aether) = (
+        MockServer::start().await,
+        MockServer::start().await,
+        MockServer::start().await,
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(status).set_body_raw(body, "application/json"))
+        .mount(&anthropic)
+        .await;
+    mount_balance(&aether).await;
+    let app = router(&anthropic, &openai, Some(&aether), managed_context()).await;
+    let response = app
+        .oneshot(messages_request(rich_body("anthropic/claude-test", false)))
+        .await
+        .unwrap();
+    let (status, _, body) = body_of(response).await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn a_managed_caller_never_sees_an_upstream_account_error() {
+    for (status, body, expected) in [
+        (
+            401,
+            error_body("authentication_error", "invalid x-api-key sk-ant-secret"),
+            502,
+        ),
+        (403, error_body("permission_error", "organization disabled"), 502),
+        (
+            400,
+            error_body("invalid_request_error", "Your credit balance is too low"),
+            502,
+        ),
+        (500, error_body("api_error", "internal at 10.0.0.7"), 503),
+    ] {
+        let (got, text) = managed_error(status, body).await;
+        let text = String::from_utf8(text).unwrap();
+        assert_eq!(got.as_u16(), expected, "{status}");
+        assert!(text.contains("the model provider is unavailable"), "{text}");
+        assert!(
+            !text.contains("sk-ant") && !text.contains("organization") && !text.contains("credit"),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_managed_caller_still_sees_plain_request_errors() {
+    let body = error_body("invalid_request_error", "max_tokens is too large");
+    let (status, got) = managed_error(400, body.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(got, body.as_bytes());
+}
+
+#[tokio::test]
+async fn an_unreachable_upstream_is_a_generic_error_without_its_address() {
+    let openai = MockServer::start().await;
+    // A port nothing listens on
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let app = router_at(&uri, &openai, None, RequestContext::empty(), None).await;
+
+    let (status, _, body) = body_of(
+        app.oneshot(messages_request(rich_body("anthropic/claude-test", false)))
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.contains("could not be reached"), "{text}");
+    assert!(!text.contains("127.0.0.1") && !text.contains("http"), "{text}");
+}
+
+#[tokio::test]
+async fn an_overloaded_upstream_is_retried_once_before_the_caller_sees_anything() {
+    let (anthropic, openai) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(529).insert_header("retry-after", "0"))
+        .up_to_n_times(1)
+        .mount(&anthropic)
+        .await;
+    mount_message(&anthropic).await;
+    let app = router(&anthropic, &openai, None, RequestContext::empty()).await;
+
+    let (status, _, body) = body_of(
+        app.oneshot(messages_request(rich_body("anthropic/claude-test", false)))
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, MESSAGE.as_bytes());
+    assert_eq!(upstream_requests(&anthropic).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_long_retry_after_is_relayed_without_a_retry() {
+    let (anthropic, openai) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "30"))
+        .mount(&anthropic)
+        .await;
+    let app = router(&anthropic, &openai, None, RequestContext::empty()).await;
+
+    let response = app
+        .oneshot(messages_request(rich_body("anthropic/claude-test", false)))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(upstream_requests(&anthropic).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_managed_request_carries_only_betas_the_gateway_can_meter() {
+    let (anthropic, openai, aether) = (
+        MockServer::start().await,
+        MockServer::start().await,
+        MockServer::start().await,
+    );
+    mount_message(&anthropic).await;
+    mount_balance(&aether).await;
+    mount_usage_meters(&aether).await;
+    let app = router(&anthropic, &openai, Some(&aether), managed_context()).await;
+
+    body_of(
+        app.oneshot(messages_request(rich_body("anthropic/claude-test", false)))
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    // The caller also asked for the long context premium beta
+    let upstream = &upstream_requests(&anthropic).await[0];
+    assert_eq!(
+        upstream.headers.get("anthropic-beta").unwrap(),
+        "prompt-caching-2024-07-31"
+    );
+}
+
+fn body_with(extra: &str) -> String {
+    format!(
+        r#"{{"model":"anthropic/claude-test","max_tokens":64,{extra},"messages":[{{"role":"user","content":"hi"}}]}}"#
+    )
+}
+
+#[tokio::test]
+async fn a_managed_request_for_something_unbillable_is_refused_before_the_upstream() {
+    for extra in [
+        r#""tools":[{"type":"code_execution_20250522","name":"code_execution"}]"#,
+        r#""tools":[{"type":"web_search_20250305","name":"web_search"}]"#,
+        r#""service_tier":"priority""#,
+        r#""speed":"fast""#,
+    ] {
+        let (anthropic, openai, aether) = (
+            MockServer::start().await,
+            MockServer::start().await,
+            MockServer::start().await,
+        );
+        mount_message(&anthropic).await;
+        mount_balance(&aether).await;
+        let app = router(&anthropic, &openai, Some(&aether), managed_context()).await;
+
+        let (status, _, body) = body_of(app.oneshot(messages_request(body_with(extra))).await.unwrap()).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{extra}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(body["error"]["message"].as_str().unwrap().contains("cannot be billed"));
+        assert!(upstream_requests(&anthropic).await.is_empty(), "{extra}");
+        assert!(received(&aether, "/credits/facet/user/usr_1/holds").await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_byok_style_request_without_billing_may_use_any_tool_and_tier() {
+    let (anthropic, openai) = (MockServer::start().await, MockServer::start().await);
+    mount_message(&anthropic).await;
+    let app = router(&anthropic, &openai, None, RequestContext::empty()).await;
+
+    let extra = r#""service_tier":"priority","tools":[{"type":"code_execution_20250522","name":"code_execution"}]"#;
+    let (status, ..) = body_of(app.oneshot(messages_request(body_with(extra))).await.unwrap()).await;
+
+    assert_eq!(status, StatusCode::OK);
+}
+
+const PRICED_MESSAGE: &str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-test","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":50,"cache_creation_input_tokens":1000,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1000},"server_tool_use":{"web_search_requests":3},"service_tier":"standard"}}"#;
+
+#[tokio::test]
+async fn one_hour_cache_writes_and_web_searches_are_billed() {
+    let (anthropic, openai, aether) = (
+        MockServer::start().await,
+        MockServer::start().await,
+        MockServer::start().await,
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(PRICED_MESSAGE, "application/json"))
+        .mount(&anthropic)
+        .await;
+    mount_balance(&aether).await;
+    mount_usage_meters(&aether).await;
+    // 100 in ($0.10) + 50 out ($0.10) + 1000 written to the one hour cache at
+    // 2x ($2.00) + 3 searches at $0.01 ($0.03) = $2.23 upstream, $4.46 retail
+    expect_one_debit(&aether, 4.46).await;
+    let app = router_priced(&anthropic, &openai, Some(&aether), managed_context(), Some(0.01)).await;
+
+    let extra = r#""tools":[{"type":"web_search_20250305","name":"web_search"}]"#;
+    let (status, ..) = body_of(app.oneshot(messages_request(body_with(extra))).await.unwrap()).await;
+
+    assert_eq!(status, StatusCode::OK);
+    wait_for(&aether, DEDUCT, 1).await;
+}
+
+#[tokio::test]
+async fn an_sse_answer_to_a_non_stream_request_is_billed_from_its_events() {
+    let (anthropic, openai, aether) = (
+        MockServer::start().await,
+        MockServer::start().await,
+        MockServer::start().await,
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream"))
+        .mount(&anthropic)
+        .await;
+    mount_balance(&aether).await;
+    mount_usage_meters(&aether).await;
+    expect_one_debit(&aether, 4.9).await;
+    let app = router(&anthropic, &openai, Some(&aether), managed_context()).await;
+
+    let (status, _, body) = body_of(
+        app.oneshot(messages_request(rich_body("anthropic/claude-test", false)))
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, STREAM.as_bytes());
+    wait_for(&aether, DEDUCT, 1).await;
+}
+
+#[tokio::test]
+async fn a_json_answer_to_a_stream_request_is_billed_from_its_usage() {
+    let (anthropic, openai, aether) = (
+        MockServer::start().await,
+        MockServer::start().await,
+        MockServer::start().await,
+    );
+    mount_message(&anthropic).await;
+    mount_balance(&aether).await;
+    mount_usage_meters(&aether).await;
+    expect_one_debit(&aether, 4.9).await;
+    let app = router(&anthropic, &openai, Some(&aether), managed_context()).await;
+
+    let (status, _, body) = body_of(
+        app.oneshot(messages_request(rich_body("anthropic/claude-test", true)))
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, MESSAGE.as_bytes());
+    wait_for(&aether, DEDUCT, 1).await;
+}
+
+#[tokio::test]
+async fn a_body_repeating_a_field_is_refused() {
+    let (anthropic, openai) = (MockServer::start().await, MockServer::start().await);
+    mount_message(&anthropic).await;
+    let app = router(&anthropic, &openai, None, RequestContext::empty()).await;
+
+    let body = r#"{"model":"anthropic/claude-test","max_tokens":5,"max_tokens":50000,"messages":[{"role":"user","content":"hi"}]}"#;
+    let (status, _, text) = body_of(app.oneshot(messages_request(body.to_owned())).await.unwrap()).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        String::from_utf8(text)
+            .unwrap()
+            .contains("repeats the `max_tokens` field")
+    );
+    assert!(upstream_requests(&anthropic).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_caller_that_disconnects_before_the_headers_still_settles_the_reservation() {
+    let (anthropic, openai, aether) = (
+        MockServer::start().await,
+        MockServer::start().await,
+        MockServer::start().await,
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(900))
+                .set_body_raw(STREAM, "text/event-stream"),
+        )
+        .mount(&anthropic)
+        .await;
+    mount_balance(&aether).await;
+    mount_usage_meters(&aether).await;
+    Mock::given(method("POST"))
+        .and(path(DEDUCT))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "success": true, "balance": 90.0 })))
+        .mount(&aether)
+        .await;
+    let app = router(&anthropic, &openai, Some(&aether), managed_context()).await;
+
+    // The caller gives up while the upstream is still thinking
+    let gone = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        app.oneshot(messages_request(rich_body("anthropic/claude-test", true))),
+    )
+    .await;
+    assert!(gone.is_err());
+
+    wait_for(&aether, DEDUCT, 1).await;
 }

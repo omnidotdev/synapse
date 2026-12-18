@@ -115,6 +115,75 @@ pub async fn guardrails_middleware(engine: Arc<GuardrailEngine>, request: Reques
     next.run(request).await
 }
 
+/// Clamp the output limit in the request body to the tier limit
+///
+/// Splices the new value into the original bytes and leaves every other byte
+/// as sent: re-serializing would reorder keys and reformat the body, and a
+/// prompt cache upstream is keyed on the body's content. A body the splice
+/// cannot read (a repeated limit field) is clamped by re-serializing it
+fn clamp_max_tokens(bytes: &[u8], limit: usize) -> Vec<u8> {
+    #[derive(Default)]
+    struct Slot<'a>(Option<&'a serde_json::value::RawValue>);
+
+    impl<'de: 'a, 'a> serde::Deserialize<'de> for Slot<'a> {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            <&serde_json::value::RawValue>::deserialize(deserializer).map(|raw| Self(Some(raw)))
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Limits<'a> {
+        #[serde(default, borrow)]
+        max_tokens: Slot<'a>,
+        #[serde(default, borrow)]
+        max_completion_tokens: Slot<'a>,
+    }
+
+    fn locate<'a>(bytes: &[u8], slot: &Slot<'a>) -> Option<(usize, usize, &'a str)> {
+        slot.0.map(|raw| {
+            let start = raw.get().as_ptr().addr().wrapping_sub(bytes.as_ptr().addr());
+            (start, start + raw.get().len(), raw.get())
+        })
+    }
+    // A raw value borrows from `bytes`, so its address locates its span
+    let Ok(limits) = serde_json::from_slice::<Limits<'_>>(bytes) else {
+        return clamp_max_tokens_reserializing(bytes, limit);
+    };
+    let unset = |slot: &Slot<'_>| slot.0.is_none_or(|raw| raw.get().trim() == "null");
+
+    // (start, end, replacement)
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    if unset(&limits.max_tokens) && unset(&limits.max_completion_tokens) {
+        if let Some((start, end, _)) = locate(bytes, &limits.max_tokens) {
+            edits.push((start, end, limit.to_string()));
+        } else if let Some(close) = bytes.iter().rposition(|byte| *byte == b'}') {
+            let empty = bytes[..close]
+                .iter()
+                .skip_while(|byte| **byte != b'{')
+                .skip(1)
+                .all(u8::is_ascii_whitespace);
+            let separator = if empty { "" } else { "," };
+            edits.push((close, close, format!("{separator}\"max_tokens\":{limit}")));
+        }
+        tracing::debug!(limit, "set output token limit on a request without one");
+    }
+    for slot in [&limits.max_tokens, &limits.max_completion_tokens] {
+        if let Some((start, end, raw)) = locate(bytes, slot)
+            && raw.parse::<u64>().is_ok_and(|current| current > limit as u64)
+        {
+            edits.push((start, end, limit.to_string()));
+            tracing::debug!(limit, "clamped output token limit");
+        }
+    }
+
+    edits.sort_by_key(|(start, ..)| std::cmp::Reverse(*start));
+    let mut body = bytes.to_vec();
+    for (start, end, replacement) in edits {
+        body.splice(start..end, replacement.bytes());
+    }
+    body
+}
+
 /// Clamp the `max_tokens` field in the request body to the tier limit
 ///
 /// If the requested `max_tokens` exceeds the plan limit, silently cap it.
@@ -123,7 +192,7 @@ pub async fn guardrails_middleware(engine: Arc<GuardrailEngine>, request: Reques
 /// `max_tokens`: left unset, an `OpenAI`-format request's output is bounded
 /// only by the model, so neither the tier cap nor the spend check (which
 /// estimates on `max_tokens`) would bound it
-fn clamp_max_tokens(bytes: &[u8], limit: usize) -> Vec<u8> {
+fn clamp_max_tokens_reserializing(bytes: &[u8], limit: usize) -> Vec<u8> {
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return bytes.to_vec();
     };
@@ -297,6 +366,38 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&result).unwrap();
         assert!(parsed.get("max_tokens").is_none());
         assert_eq!(parsed["max_completion_tokens"], 500);
+    }
+
+    #[test]
+    fn clamping_leaves_every_other_byte_as_sent() {
+        let body = r#"{ "system":[{"type":"text","text":"a","cache_control":{"type":"ephemeral"}}], "max_tokens" : 50000 ,"model":"m", "zeta":1,"alpha":2}"#;
+        let clamped = clamp_max_tokens(body.as_bytes(), 4096);
+        assert_eq!(String::from_utf8(clamped).unwrap(), body.replace("50000", "4096"));
+        // Under the limit, nothing changes at all
+        assert_eq!(clamp_max_tokens(body.as_bytes(), 100_000), body.as_bytes());
+    }
+
+    #[test]
+    fn a_missing_limit_is_inserted_without_touching_the_rest() {
+        let body = r#"{"zeta":1, "model":"m", "alpha":[1, 2] }"#;
+        let clamped = String::from_utf8(clamp_max_tokens(body.as_bytes(), 1024)).unwrap();
+        assert_eq!(clamped, r#"{"zeta":1, "model":"m", "alpha":[1, 2] ,"max_tokens":1024}"#);
+        assert_eq!(
+            String::from_utf8(clamp_max_tokens(b"{}", 7)).unwrap(),
+            r#"{"max_tokens":7}"#
+        );
+        let null = r#"{"max_tokens":null,"model":"m"}"#;
+        assert_eq!(
+            String::from_utf8(clamp_max_tokens(null.as_bytes(), 9)).unwrap(),
+            r#"{"max_tokens":9,"model":"m"}"#
+        );
+    }
+
+    #[test]
+    fn a_repeated_limit_is_still_clamped() {
+        let result = clamp_max_tokens(br#"{"max_tokens":1,"max_tokens":50000}"#, 4096);
+        let parsed: serde_json::Value = serde_json::from_slice(&result).unwrap();
+        assert_eq!(parsed["max_tokens"], 4096);
     }
 
     #[test]

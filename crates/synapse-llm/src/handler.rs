@@ -8,12 +8,13 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing};
 use futures_util::{Stream, StreamExt};
+use serde::Deserialize;
 use synapse_core::RequestContext;
 
 use crate::charge::{CHARGE_ID_HEADER, ChargeLedger};
 use crate::convert;
 use crate::error::LlmError;
-use crate::passthrough::{PassthroughBody, PassthroughResponse};
+use crate::passthrough::{PassthroughBody, PassthroughOutcome, PassthroughResponse, RequestFeatures};
 use crate::protocol::anthropic::{AnthropicRequest, AnthropicResponse};
 use crate::protocol::openai::{
     OpenAiModel, OpenAiModelList, OpenAiRequest, OpenAiResponse, SynapseCreditsPerMtok, SynapseModelInfo,
@@ -240,7 +241,13 @@ async fn anthropic_messages(
     axum::Extension(context): axum::Extension<RequestContext>,
     body: Bytes,
 ) -> Response {
-    let mut value: serde_json::Value = match serde_json::from_slice(&body) {
+    // A body that repeats a field is read differently by parsers that keep
+    // the first value and parsers that keep the last, so the gateway's reading
+    // (guardrails, limits, billing) could differ from the upstream's
+    if let Err(reason) = reject_duplicate_fields(&body) {
+        return error_to_anthropic_response(LlmError::InvalidRequest(reason));
+    }
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(_) => {
             return error_to_anthropic_response(LlmError::InvalidRequest("request body is not valid JSON".to_owned()));
@@ -261,12 +268,14 @@ async fn anthropic_messages(
     else {
         return error_to_anthropic_response(LlmError::InvalidRequest("model is required".to_owned()));
     };
+    let features = RequestFeatures::of(&value);
 
     // The typed request is the gateway's reading of the body, for routing,
     // the spend estimate, and translation. `system` may be an array of
     // blocks: it is read as its text here, while the forwarded body keeps it
+    let mut value = value;
     flatten_system(&mut value);
-    let (internal_request, unreadable) = match serde_json::from_value::<AnthropicRequest>(value) {
+    let (mut internal_request, unreadable) = match AnthropicRequest::deserialize(&value) {
         Ok(wire_request) => {
             if wire_request.messages.is_empty() {
                 return error_to_anthropic_response(LlmError::InvalidRequest(
@@ -276,20 +285,24 @@ async fn anthropic_messages(
             (CompletionRequest::from(wire_request), None)
         }
         // A body only a native Anthropic upstream understands is still
-        // forwarded; its size stands in for its content in the spend estimate
+        // forwarded; its text (inline file data left out) stands in for its
+        // content in the spend estimate
         Err(e) => (
-            opaque_request(&model, is_stream, max_tokens, &body),
+            opaque_request(&model, is_stream, max_tokens, value),
             Some(e.to_string()),
         ),
     };
 
-    let (context, charges) = with_charge_ledger(context);
+    let (mut context, charges) = with_charge_ledger(context);
 
-    match state.anthropic_passthrough(&body, &internal_request, &context).await {
-        Ok(Some(passthrough)) => {
+    match state
+        .anthropic_passthrough(&body, &internal_request, &features, &context)
+        .await
+    {
+        Ok(PassthroughOutcome::Served(passthrough)) => {
             return with_charge_header(passthrough_response(passthrough), &charges);
         }
-        Ok(None) => {}
+        Ok(PassthroughOutcome::Translate(resolved)) => resolved.apply(&mut internal_request, &mut context),
         Err(e) => return with_charge_header(error_to_anthropic_response(e), &charges),
     }
 
@@ -317,6 +330,40 @@ async fn anthropic_messages(
     with_charge_header(response, &charges)
 }
 
+/// Refuse a JSON object body that repeats a top-level field
+fn reject_duplicate_fields(body: &[u8]) -> Result<(), String> {
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+
+    struct Fields;
+
+    impl<'de> Visitor<'de> for Fields {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut seen = std::collections::HashSet::new();
+            let mut repeated = None;
+            while let Some(key) = map.next_key::<String>()? {
+                map.next_value::<IgnoredAny>()?;
+                if !seen.insert(key.clone()) && repeated.is_none() {
+                    repeated = Some(key);
+                }
+            }
+            Ok(repeated)
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    match deserializer.deserialize_map(Fields) {
+        Ok(Some(field)) => Err(format!("request body repeats the `{field}` field")),
+        // Anything else wrong with the body is reported by the parse that follows
+        Ok(None) | Err(_) => Ok(()),
+    }
+}
+
 /// Read an array `system` as its text blocks joined, the form the typed
 /// request carries
 fn flatten_system(value: &mut serde_json::Value) {
@@ -335,13 +382,20 @@ fn flatten_system(value: &mut serde_json::Value) {
 }
 
 /// A request standing in for a body the typed request cannot read: its model,
-/// stream flag, output limit, and text as one message
-fn opaque_request(model: &str, stream: bool, max_tokens: Option<u32>, body: &Bytes) -> CompletionRequest {
+/// stream flag, output limit, and text (inline base64 data left out, since it
+/// is not text and would swamp the estimate) as one message
+fn opaque_request(
+    model: &str,
+    stream: bool,
+    max_tokens: Option<u32>,
+    mut body: serde_json::Value,
+) -> CompletionRequest {
+    strip_inline_data(&mut body);
     CompletionRequest {
         model: model.to_owned(),
         messages: vec![crate::types::Message {
             role: crate::types::Role::User,
-            content: crate::types::Content::Text(String::from_utf8_lossy(body).into_owned()),
+            content: crate::types::Content::Text(body.to_string()),
             name: None,
             tool_calls: None,
             tool_call_id: None,
@@ -354,6 +408,24 @@ fn opaque_request(model: &str, stream: bool, max_tokens: Option<u32>, body: &Byt
         tools: None,
         tool_choice: None,
         stream,
+    }
+}
+
+/// Empty the base64 `data` of every inline source (image, document)
+fn strip_inline_data(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("type").and_then(serde_json::Value::as_str) == Some("base64")
+                && let Some(data) = map.get_mut("data")
+            {
+                *data = serde_json::Value::Null;
+            }
+            for child in map.values_mut() {
+                strip_inline_data(child);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_inline_data),
+        _ => {}
     }
 }
 
@@ -519,4 +591,36 @@ fn uuid_simple() -> String {
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
 
     format!("{now:x}{count:04x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_file_data_is_left_out_of_the_spend_estimate() {
+        let image = "A".repeat(2 << 20);
+        let body = serde_json::json!({
+            "model": "m",
+            "tools": [{ "type": "web_search_20250305", "name": "web_search" }],
+            "messages": [{ "role": "user", "content": [
+                { "type": "text", "text": "what is this" },
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": image } }
+            ] }]
+        });
+        let request = opaque_request("m", false, Some(10), body);
+        let tokens = crate::estimate::estimated_input_tokens(&request.messages);
+        assert!(tokens < 200, "{tokens}");
+    }
+
+    #[test]
+    fn a_repeated_top_level_field_is_found() {
+        assert_eq!(
+            reject_duplicate_fields(br#"{"a":1,"model":"x","a":{"b":1}}"#),
+            Err("request body repeats the `a` field".to_owned())
+        );
+        // The same name nested is not a repeat
+        assert!(reject_duplicate_fields(br#"{"a":{"a":1},"b":[{"b":2},{"b":3}]}"#).is_ok());
+        assert!(reject_duplicate_fields(b"not json").is_ok());
+    }
 }

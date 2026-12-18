@@ -29,6 +29,38 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// and gateway headers stay behind
 pub const PASSTHROUGH_REQUEST_HEADERS: [&str; 2] = ["anthropic-version", "anthropic-beta"];
 
+/// Beta flags a managed request may carry: features the gateway can meter
+/// at the token rates it already prices (prompt caching, tool streaming,
+/// interleaved thinking, server side fallback, effort and output settings).
+/// Any other flag (the long context premium, server tools, files, MCP) is
+/// dropped from a managed request, since it could be billed upstream at a
+/// rate the gateway does not charge. A BYOK request forwards every flag
+const MANAGED_BETA_PREFIXES: [&str; 8] = [
+    "prompt-caching-",
+    "extended-cache-ttl-",
+    "fine-grained-tool-streaming-",
+    "eager-input-streaming-",
+    "interleaved-thinking-",
+    "server-side-fallback-",
+    "effort-",
+    "token-efficient-tools-",
+];
+
+/// The `anthropic-beta` flags to send: all of the caller's for BYOK, only
+/// the meterable ones for a managed request
+fn beta_flags(headers: &http::HeaderMap, managed: bool) -> Option<String> {
+    let flags: Vec<&str> = headers
+        .get_all("anthropic-beta")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|flag| !flag.is_empty())
+        .filter(|flag| !managed || MANAGED_BETA_PREFIXES.iter().any(|prefix| flag.starts_with(prefix)))
+        .collect();
+    (!flags.is_empty()).then(|| flags.join(","))
+}
+
 /// Anthropic Messages API provider
 pub struct AnthropicProvider {
     name: String,
@@ -109,8 +141,12 @@ impl AnthropicProvider {
                     .cloned()
                     .unwrap_or_else(|| http::HeaderValue::from_static(ANTHROPIC_VERSION)),
             );
-        for beta in caller_headers.get_all("anthropic-beta") {
-            builder = builder.header("anthropic-beta", beta);
+        let managed = context
+            .billing_identity
+            .as_ref()
+            .is_some_and(|identity| identity.mode == synapse_core::BillingMode::Managed);
+        if let Some(flags) = beta_flags(caller_headers, managed) {
+            builder = builder.header("anthropic-beta", flags);
         }
         builder = builder.headers(extra_headers).body(body);
 
@@ -120,7 +156,7 @@ impl AnthropicProvider {
 
         builder.send().await.map_err(|e| {
             tracing::error!(provider = %self.name, error = %e, "upstream passthrough request failed");
-            LlmError::Upstream(e.to_string())
+            LlmError::Upstream("upstream request failed".to_owned())
         })
     }
 
@@ -264,5 +300,43 @@ impl Provider for AnthropicProvider {
         });
 
         Ok(Box::pin(mapped))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(values: &[&str]) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        for value in values {
+            headers.append("anthropic-beta", http::HeaderValue::from_str(value).unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn a_byok_request_forwards_every_beta_flag() {
+        let headers = headers(&[
+            "prompt-caching-2024-07-31, context-1m-2025-08-07",
+            "files-api-2025-04-14",
+        ]);
+        assert_eq!(
+            beta_flags(&headers, false).as_deref(),
+            Some("prompt-caching-2024-07-31,context-1m-2025-08-07,files-api-2025-04-14")
+        );
+    }
+
+    #[test]
+    fn a_managed_request_keeps_only_meterable_beta_flags() {
+        let headers = headers(&[
+            "prompt-caching-2024-07-31, context-1m-2025-08-07",
+            "interleaved-thinking-2025-05-14",
+        ]);
+        assert_eq!(
+            beta_flags(&headers, true).as_deref(),
+            Some("prompt-caching-2024-07-31,interleaved-thinking-2025-05-14")
+        );
+        assert_eq!(beta_flags(&self::headers(&["context-1m-2025-08-07"]), true), None);
     }
 }

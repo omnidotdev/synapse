@@ -21,17 +21,19 @@
 //! stream cannot be moved once bytes have reached the caller
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures_util::{FutureExt, Stream};
+use futures_util::{FutureExt, Stream, StreamExt};
 use serde::Deserialize;
 use synapse_core::RequestContext;
 use synapse_routing::RequestFeedback;
 
 use crate::error::LlmError;
 use crate::meter::{SETTLE_WAIT, Settle, Settling, spawn};
+use crate::provider::Provider;
 use crate::state::{LlmState, Served, settle_unserved};
 use crate::types::{CompletionRequest, RequestCost, Usage};
 
@@ -40,6 +42,19 @@ const RELAYED_RESPONSE_HEADERS: [&str; 4] = ["content-type", "cache-control", "r
 
 /// Longest SSE line the usage scanner buffers; a longer one is skipped
 const MAX_SCANNED_LINE_BYTES: usize = 4 << 20;
+
+/// Longest `retry-after` a passthrough waits out before its one retry
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
+
+/// Wait before the retry when the upstream names none
+const DEFAULT_RETRY_WAIT: Duration = Duration::from_millis(500);
+
+/// Statuses a managed caller sees as the upstream sent them: errors in the
+/// request itself or plain overload, which say nothing about Omni's account
+const RELAYED_MANAGED_STATUSES: [u16; 5] = [400, 413, 422, 429, 529];
+
+/// `service_tier` request values served at the standard price
+const STANDARD_SERVICE_TIERS: [&str; 2] = ["auto", "standard_only"];
 
 /// The body of a passthrough response
 pub enum PassthroughBody {
@@ -62,28 +77,131 @@ pub struct PassthroughResponse {
     pub cost: Option<RequestCost>,
 }
 
+/// What a passthrough attempt decided
+pub enum PassthroughOutcome {
+    /// The request was served by an Anthropic upstream
+    Served(PassthroughResponse),
+    /// The request resolves to another provider: translate it, using what
+    /// was already resolved
+    Translate(PreResolved),
+}
+
+/// A request's provider resolution, carried on its context so the
+/// translating path does not repeat the free allowance check and routing
+#[derive(Clone)]
+pub struct PreResolved {
+    /// The model the request names after the free allowance check
+    pub(crate) model: String,
+    pub(crate) provider_name: String,
+    pub(crate) model_id: String,
+    pub(crate) provider: Arc<dyn Provider>,
+    pub(crate) explicit_provider: bool,
+}
+
+impl PreResolved {
+    /// Set what was resolved on the request and its context
+    pub fn apply(self, request: &mut CompletionRequest, context: &mut RequestContext) {
+        request.model.clone_from(&self.model);
+        context.parts.extensions.insert(self);
+    }
+}
+
+/// What a Messages body asks for beyond tokens, read from its JSON
+#[derive(Debug, Default, Clone)]
+pub struct RequestFeatures {
+    /// Whether the body enables the web search server tool
+    pub web_search: bool,
+    /// A server tool the gateway cannot price (code execution, MCP)
+    pub unpriced_tool: Option<String>,
+    /// The `service_tier` the body asks for
+    pub service_tier: Option<String>,
+    /// The `speed` the body asks for
+    pub speed: Option<String>,
+}
+
+impl RequestFeatures {
+    /// Read the features of a Messages body
+    pub fn of(body: &serde_json::Value) -> Self {
+        let text = |field: &str| body.get(field).and_then(serde_json::Value::as_str).map(str::to_owned);
+        let mut features = Self {
+            service_tier: text("service_tier"),
+            speed: text("speed"),
+            ..Self::default()
+        };
+        if body
+            .get("mcp_servers")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|servers| !servers.is_empty())
+        {
+            features.unpriced_tool = Some("mcp_servers".to_owned());
+        }
+        for tool in body
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let kind = tool.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+            if kind.starts_with("web_search") {
+                features.web_search = true;
+            } else if kind.starts_with("code_execution") || kind.starts_with("mcp") {
+                features.unpriced_tool = Some(kind.to_owned());
+            }
+        }
+        features
+    }
+
+    /// Refuse what a managed key cannot be billed for
+    fn check_managed(&self, web_search_priced: bool) -> Result<(), LlmError> {
+        let refuse = |what: &str| {
+            Err(LlmError::InvalidRequest(format!(
+                "{what} is not available on this key because its usage cannot be billed"
+            )))
+        };
+        if let Some(tool) = &self.unpriced_tool {
+            return refuse(&format!("the `{tool}` tool"));
+        }
+        if self.web_search && !web_search_priced {
+            return refuse("the web search tool");
+        }
+        if let Some(tier) = self
+            .service_tier
+            .as_deref()
+            .filter(|tier| !STANDARD_SERVICE_TIERS.contains(tier))
+        {
+            return refuse(&format!("`service_tier` `{tier}`"));
+        }
+        if let Some(speed) = self.speed.as_deref().filter(|speed| *speed != "standard") {
+            return refuse(&format!("`speed` `{speed}`"));
+        }
+        Ok(())
+    }
+}
+
 impl LlmState {
     /// Forward an Anthropic Messages request to its upstream verbatim, when
     /// the request resolves to an Anthropic upstream
     ///
     /// `request` is the gateway's reading of `raw`, used for model
     /// resolution, routing, and the spend estimate; `raw` is what is
-    /// forwarded. Answers `Ok(None)` when the request does not resolve to an
-    /// Anthropic upstream (the caller translates it as before), before any
+    /// forwarded, and `features` what it asks for beyond tokens. Answers
+    /// [`PassthroughOutcome::Translate`] when the request does not resolve to
+    /// an Anthropic upstream (the caller translates it as before), before any
     /// spend is reserved
     ///
     /// # Errors
     ///
     /// Returns an error when model or key resolution, or the spend check,
-    /// refuses the request, or the upstream cannot be reached. An upstream
-    /// that answers with an error status is not an error here: its response
-    /// is relayed
+    /// refuses the request, a managed request asks for something that cannot
+    /// be billed, or the upstream cannot be reached. An upstream that answers
+    /// with an error status is not an error here: its response is relayed
     pub async fn anthropic_passthrough(
         &self,
         raw: &Bytes,
         request: &CompletionRequest,
+        features: &RequestFeatures,
         context: &RequestContext,
-    ) -> Result<Option<PassthroughResponse>, LlmError> {
+    ) -> Result<PassthroughOutcome, LlmError> {
         let mut request = request.clone();
         let mut context = context.clone();
 
@@ -91,12 +209,24 @@ impl LlmState {
         #[cfg(feature = "billing")]
         self.hold_free_allowance_to_free_model(&mut request, &context).await;
 
-        let (provider_name, model_id, provider, _) = self.resolve_provider(&request.model, &request, &context).await?;
+        let (provider_name, model_id, provider, explicit_provider) =
+            self.resolve_provider(&request.model, &request, &context).await?;
         if provider.as_anthropic().is_none() {
-            return Ok(None);
+            return Ok(PassthroughOutcome::Translate(PreResolved {
+                model: request.model,
+                provider_name,
+                model_id,
+                provider,
+                explicit_provider,
+            }));
         }
 
         self.resolve_api_key_for_request(&mut context, &provider_name)?;
+
+        let managed = is_managed(&context);
+        if managed {
+            features.check_managed(self.inner.web_search_usd.is_some())?;
+        }
 
         #[cfg(feature = "billing")]
         let held: crate::state::Held = {
@@ -123,23 +253,35 @@ impl LlmState {
             context,
             served,
             held,
+            managed,
             prompt_estimate,
             started: Instant::now(),
         };
 
-        if request.stream {
-            attempt.stream(&provider, body).await.map(Some)
-        } else {
-            // Served on its own task, so a caller that disconnects mid-call
-            // cannot cancel it between the upstream response and its
-            // settlement: the upstream bills Omni either way
-            let handle = tokio::spawn(async move { attempt.complete(&provider, body).await });
-            handle
-                .await
-                .map_err(|e| LlmError::Internal(anyhow::anyhow!("passthrough task failed: {e}")))?
-                .map(Some)
-        }
+        // Served on its own task, so a caller that disconnects while the
+        // upstream is answering cannot cancel it between the reservation and
+        // its settlement: the upstream bills Omni either way
+        let stream = request.stream;
+        let handle = tokio::spawn(async move {
+            if stream {
+                attempt.stream(&provider, body).await
+            } else {
+                attempt.complete(&provider, body).await
+            }
+        });
+        handle
+            .await
+            .map_err(|e| LlmError::Internal(anyhow::anyhow!("passthrough task failed: {e}")))?
+            .map(PassthroughOutcome::Served)
     }
+}
+
+/// Whether the request is billed to Omni's own provider key
+fn is_managed(context: &RequestContext) -> bool {
+    context
+        .billing_identity
+        .as_ref()
+        .is_some_and(|identity| identity.mode == synapse_core::BillingMode::Managed)
 }
 
 /// One passthrough call, from the upstream request to its settlement
@@ -148,29 +290,42 @@ struct Attempt {
     context: RequestContext,
     served: Served,
     held: crate::state::Held,
+    /// Whether the request runs on Omni's key
+    managed: bool,
     prompt_estimate: u32,
     started: Instant,
 }
 
 impl Attempt {
-    /// Send the request upstream, answering the response or the failure to
-    /// reach it (which frees the reservation)
-    async fn send(
-        &self,
-        provider: &std::sync::Arc<dyn crate::provider::Provider>,
-        body: Bytes,
-    ) -> Result<reqwest::Response, LlmError> {
+    /// Send the request upstream, retrying once on the same provider when it
+    /// is overloaded or erroring and asks to be retried within
+    /// [`MAX_RETRY_WAIT`], answering the response or the failure to reach it
+    async fn send(&self, provider: &Arc<dyn Provider>, body: Bytes) -> Result<reqwest::Response, LlmError> {
         let Some(anthropic) = provider.as_anthropic() else {
             return Err(LlmError::Internal(anyhow::anyhow!(
                 "passthrough provider is not Anthropic"
             )));
         };
-        match anthropic.forward_messages(body, &self.context).await {
-            Ok(response) => Ok(response),
-            Err(e) => {
-                self.record_outcome(false, None);
-                Err(e)
+        let mut retried = false;
+        loop {
+            let response = match anthropic.forward_messages(body.clone(), &self.context).await {
+                Ok(response) => response,
+                Err(e) => {
+                    self.record_outcome(false, None);
+                    return Err(e);
+                }
+            };
+            let status = response.status();
+            let transient = status == http::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+            if retried || !transient {
+                return Ok(response);
             }
+            let Some(wait) = retry_wait(response.headers()) else {
+                return Ok(response);
+            };
+            tracing::info!(provider = %self.served.provider, status = %status, "retrying the upstream once");
+            retried = true;
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -193,41 +348,68 @@ impl Attempt {
     }
 
     /// Relay an upstream error response, freeing the reservation
+    ///
+    /// A managed caller sees the upstream's own answer only for errors in its
+    /// request and plain overload; an authentication, permission, or billing
+    /// failure is Omni's account problem and reaches the caller as a generic
+    /// error (the detail is logged), and counts against the provider's health
     async fn relay_error(self, response: reqwest::Response) -> Result<PassthroughResponse, LlmError> {
         let status = response.status();
-        // Overload and rate limits count against the provider's health,
-        // like a failed translated attempt
-        let unhealthy = status.is_server_error() || status == http::StatusCode::TOO_MANY_REQUESTS;
-        self.record_outcome(!unhealthy, None);
-        tracing::warn!(
-            provider = %self.served.provider,
-            status = %status,
-            "upstream returned error, relaying it"
-        );
-
         let headers = relayed_headers(response.headers());
         let body = match response.bytes().await {
             Ok(body) => body,
             Err(e) => {
+                tracing::error!(provider = %self.served.provider, error = %e, "reading the upstream error failed");
+                self.record_outcome(false, None);
                 settle_unserved(&self.context, self.held);
-                return Err(LlmError::Upstream(e.to_string()));
+                return Err(LlmError::Upstream("upstream response could not be read".to_owned()));
             }
         };
+
+        let account_problem = is_account_problem(status, &body);
+        let unhealthy = account_problem || status.is_server_error() || status == http::StatusCode::TOO_MANY_REQUESTS;
+        self.record_outcome(!unhealthy, None);
+        tracing::warn!(
+            provider = %self.served.provider,
+            status = %status,
+            detail = %String::from_utf8_lossy(&body[..body.len().min(500)]),
+            "upstream returned error"
+        );
         settle_unserved(&self.context, self.held);
+
+        let relay = !self.managed || (RELAYED_MANAGED_STATUSES.contains(&status.as_u16()) && !account_problem);
+        if relay {
+            return Ok(PassthroughResponse {
+                status,
+                headers,
+                body: PassthroughBody::Bytes(body),
+                cost: None,
+            });
+        }
+        let (status, kind) = if status.is_server_error() && !account_problem {
+            (http::StatusCode::SERVICE_UNAVAILABLE, "overloaded_error")
+        } else {
+            (http::StatusCode::BAD_GATEWAY, "api_error")
+        };
+        let body = serde_json::json!({
+            "type": "error",
+            "error": { "type": kind, "message": "the model provider is unavailable, try again later" }
+        });
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
         Ok(PassthroughResponse {
             status,
             headers,
-            body: PassthroughBody::Bytes(body),
+            body: PassthroughBody::Bytes(Bytes::from(body.to_string())),
             cost: None,
         })
     }
 
     /// Serve a non-streamed request
-    async fn complete(
-        self,
-        provider: &std::sync::Arc<dyn crate::provider::Provider>,
-        body: Bytes,
-    ) -> Result<PassthroughResponse, LlmError> {
+    async fn complete(self, provider: &Arc<dyn Provider>, body: Bytes) -> Result<PassthroughResponse, LlmError> {
         let response = match self.send(provider, body).await {
             Ok(response) => response,
             Err(e) => {
@@ -238,19 +420,37 @@ impl Attempt {
         if !response.status().is_success() {
             return self.relay_error(response).await;
         }
+        self.finish_buffered(response).await
+    }
 
+    /// Read a whole successful response, bill it, and relay it
+    ///
+    /// The body's own format decides how its usage is read, whatever the
+    /// request asked for: an upstream may answer a non-stream request with
+    /// SSE, or a stream request with JSON
+    async fn finish_buffered(self, response: reqwest::Response) -> Result<PassthroughResponse, LlmError> {
         let status = response.status();
         let headers = relayed_headers(response.headers());
+        let is_sse = is_event_stream(&headers);
         let body = match response.bytes().await {
             Ok(body) => body,
             Err(e) => {
+                tracing::error!(provider = %self.served.provider, error = %e, "reading the upstream response failed");
                 self.record_outcome(false, None);
                 settle_unserved(&self.context, self.held);
-                return Err(LlmError::Upstream(e.to_string()));
+                return Err(LlmError::Upstream("upstream response could not be read".to_owned()));
             }
         };
 
-        let usage = response_usage(&body).unwrap_or_else(|| {
+        let usage = if is_sse {
+            let mut scanner = UsageScanner::default();
+            scanner.push(&body);
+            scanner.push(b"\n");
+            Some(scanner.billable(self.prompt_estimate)).filter(|_| scanner.usage.is_reported())
+        } else {
+            response_usage(&body)
+        };
+        let usage = usage.unwrap_or_else(|| {
             // An upstream that reports no usage is billed on an estimate
             // rather than served for free
             let output = u32::try_from(body.len() / 4).unwrap_or(u32::MAX);
@@ -276,11 +476,7 @@ impl Attempt {
 
     /// Serve a streamed request: the upstream bytes are relayed untouched
     /// while a scanner reads the usage out of them
-    async fn stream(
-        self,
-        provider: &std::sync::Arc<dyn crate::provider::Provider>,
-        body: Bytes,
-    ) -> Result<PassthroughResponse, LlmError> {
+    async fn stream(self, provider: &Arc<dyn Provider>, body: Bytes) -> Result<PassthroughResponse, LlmError> {
         let response = match self.send(provider, body).await {
             Ok(response) => response,
             Err(e) => {
@@ -290,6 +486,11 @@ impl Attempt {
         };
         if !response.status().is_success() {
             return self.relay_error(response).await;
+        }
+        // An upstream that answers a stream request with a whole body is
+        // read and billed as one
+        if !is_event_stream(response.headers()) {
+            return self.finish_buffered(response).await;
         }
         self.record_outcome(true, None);
 
@@ -303,7 +504,10 @@ impl Attempt {
         let status = response.status();
         let headers = relayed_headers(response.headers());
         let settle = self.state.stream_settlement(&self.context, &self.served, self.held);
-        let stream = PassthroughStream::new(Box::pin(response.bytes_stream()), self.prompt_estimate, settle);
+        let upstream = response
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(|e| LlmError::Streaming(e.to_string())));
+        let stream = PassthroughStream::new(Box::pin(upstream), self.prompt_estimate, settle);
         Ok(PassthroughResponse {
             status,
             headers,
@@ -311,6 +515,35 @@ impl Attempt {
             cost: None,
         })
     }
+}
+
+/// Whether an upstream error is a problem with Omni's account at the
+/// provider (credentials, permission, credit balance) rather than the request
+fn is_account_problem(status: http::StatusCode, body: &[u8]) -> bool {
+    if matches!(status.as_u16(), 401..=403) {
+        return true;
+    }
+    let text = String::from_utf8_lossy(&body[..body.len().min(2048)]).to_ascii_lowercase();
+    text.contains("credit balance") || text.contains("billing") || text.contains("api key")
+}
+
+/// How long to wait before the one retry, `None` when the upstream asks for
+/// longer than [`MAX_RETRY_WAIT`]
+fn retry_wait(headers: &http::HeaderMap) -> Option<Duration> {
+    let Some(value) = headers.get(http::header::RETRY_AFTER) else {
+        return Some(DEFAULT_RETRY_WAIT);
+    };
+    let seconds = value.to_str().ok()?.trim().parse::<f64>().ok()?;
+    let wait = Duration::try_from_secs_f64(seconds.max(0.0)).ok()?;
+    (wait <= MAX_RETRY_WAIT).then_some(wait)
+}
+
+/// Whether a response is an SSE stream
+fn is_event_stream(headers: &http::HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with("text/event-stream"))
 }
 
 /// The upstream response headers the caller may see
@@ -368,6 +601,9 @@ struct WireUsage {
     output: Option<u32>,
     cache_write: Option<u32>,
     cache_read: Option<u32>,
+    /// The part of the cache writes made to the one hour cache
+    cache_write_1h: Option<u32>,
+    web_search: Option<u32>,
 }
 
 impl WireUsage {
@@ -381,6 +617,23 @@ impl WireUsage {
                 .and_then(serde_json::Value::as_u64)
                 .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX))
         };
+        let nested = |outer: &str, name: &str| {
+            usage
+                .get(outer)
+                .and_then(|inner| inner.get(name))
+                .and_then(serde_json::Value::as_u64)
+                .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX))
+        };
+        self.cache_write_1h = nested("cache_creation", "ephemeral_1h_input_tokens").or(self.cache_write_1h);
+        self.web_search = nested("server_tool_use", "web_search_requests").or(self.web_search);
+        // A premium tier is billed by the provider at a rate the gateway does
+        // not price, so it is refused on managed keys when requested and
+        // flagged here when the provider applied it anyway
+        let premium = usage.get("service_tier").and_then(serde_json::Value::as_str) == Some("priority")
+            || usage.get("speed").and_then(serde_json::Value::as_str) == Some("fast");
+        if premium {
+            tracing::warn!("upstream applied a premium tier, billing it at the standard rate");
+        }
         self.input = field("input_tokens").or(self.input);
         self.output = field("output_tokens").or(self.output);
         self.cache_write = field("cache_creation_input_tokens").or(self.cache_write);
@@ -410,6 +663,8 @@ fn usage_of(wire: &WireUsage, prompt_estimate: u32, output_tokens: u32) -> Usage
             .saturating_add(cache_read_tokens),
         cache_write_tokens,
         cache_read_tokens,
+        cache_write_1h_tokens: wire.cache_write_1h.unwrap_or(0).min(cache_write_tokens),
+        web_search_requests: wire.web_search.unwrap_or(0),
         cost: None,
     }
 }
@@ -519,17 +774,23 @@ impl UsageScanner {
 /// when the upstream fails partway, or when the caller disconnects and the
 /// stream is dropped (settled in the background)
 struct PassthroughStream {
-    inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    inner: Pin<Box<dyn Stream<Item = Result<Bytes, LlmError>> + Send>>,
     scanner: UsageScanner,
     prompt_estimate: u32,
     settle: Option<Settle>,
     failed: bool,
+    /// The upstream is finished with, by its end or its failure
+    inner_done: bool,
     waiting: Option<(tokio::task::JoinHandle<()>, Pin<Box<tokio::time::Sleep>>)>,
 }
 
+/// The SSE event a stream the upstream cut off ends with, in Anthropic's own
+/// error format, so the caller sees why it stopped instead of a bare close
+const INTERRUPTED_EVENT: &str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"the upstream connection was interrupted\"}}\n\n";
+
 impl PassthroughStream {
     fn new(
-        inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+        inner: Pin<Box<dyn Stream<Item = Result<Bytes, LlmError>> + Send>>,
         prompt_estimate: u32,
         settle: Settle,
     ) -> Self {
@@ -539,6 +800,7 @@ impl PassthroughStream {
             prompt_estimate,
             settle: Some(settle),
             failed: false,
+            inner_done: false,
             waiting: None,
         }
     }
@@ -578,16 +840,24 @@ impl Stream for PassthroughStream {
                 return Poll::Ready(None);
             }
 
-            match this.inner.as_mut().poll_next(cx) {
+            let next = if this.inner_done {
+                Poll::Ready(None)
+            } else {
+                this.inner.as_mut().poll_next(cx)
+            };
+            match next {
                 Poll::Ready(Some(Ok(chunk))) => {
                     this.scanner.push(&chunk);
                     return Poll::Ready(Some(Ok(chunk)));
                 }
                 Poll::Ready(Some(Err(e))) => {
+                    tracing::warn!(error = %e, "upstream stream failed partway");
                     this.failed = true;
-                    return Poll::Ready(Some(Err(LlmError::Streaming(e.to_string()))));
+                    this.inner_done = true;
+                    return Poll::Ready(Some(Ok(Bytes::from_static(INTERRUPTED_EVENT.as_bytes()))));
                 }
                 Poll::Ready(None) => {
+                    this.inner_done = true;
                     let Some(task) = this.start_settlement().and_then(spawn) else {
                         return Poll::Ready(None);
                     };
@@ -689,6 +959,108 @@ mod tests {
             ),
             (12, 42, 7, 90)
         );
+    }
+
+    #[test]
+    fn requests_are_checked_for_what_a_managed_key_cannot_bill() {
+        let features = |body: serde_json::Value| RequestFeatures::of(&body);
+        let ok = features(serde_json::json!({"tools":[{"name":"x","input_schema":{}}],"service_tier":"auto"}));
+        assert!(ok.check_managed(false).is_ok());
+        assert!(
+            features(serde_json::json!({"tools":[{"type":"code_execution_20250522","name":"c"}]}))
+                .check_managed(true)
+                .is_err()
+        );
+        assert!(
+            features(serde_json::json!({"mcp_servers":[{"name":"m"}]}))
+                .check_managed(true)
+                .is_err()
+        );
+        let search = features(serde_json::json!({"tools":[{"type":"web_search_20250305","name":"web_search"}]}));
+        assert!(search.check_managed(false).is_err());
+        assert!(search.check_managed(true).is_ok());
+        assert!(
+            features(serde_json::json!({"service_tier":"priority"}))
+                .check_managed(true)
+                .is_err()
+        );
+        assert!(
+            features(serde_json::json!({"speed":"fast"}))
+                .check_managed(true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn nested_usage_reports_one_hour_cache_writes_and_web_searches() {
+        let body = br#"{"usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":1000,
+            "cache_creation":{"ephemeral_5m_input_tokens":400,"ephemeral_1h_input_tokens":600},
+            "server_tool_use":{"web_search_requests":3}}}"#;
+        let usage = response_usage(body).unwrap();
+        assert_eq!(
+            (
+                usage.cache_write_tokens,
+                usage.cache_write_1h_tokens,
+                usage.web_search_requests
+            ),
+            (1000, 600, 3)
+        );
+    }
+
+    #[test]
+    fn upstream_account_problems_are_told_from_request_errors() {
+        let status = |code: u16| http::StatusCode::from_u16(code).unwrap();
+        assert!(is_account_problem(status(401), b"{}"));
+        assert!(is_account_problem(status(403), b"{}"));
+        assert!(is_account_problem(
+            status(400),
+            br#"{"error":{"message":"Your credit balance is too low"}}"#
+        ));
+        assert!(!is_account_problem(
+            status(400),
+            br#"{"error":{"message":"max_tokens is too large"}}"#
+        ));
+    }
+
+    #[test]
+    fn a_retry_after_over_ten_seconds_is_not_waited_out() {
+        let with = |value: &str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(http::header::RETRY_AFTER, http::HeaderValue::from_str(value).unwrap());
+            headers
+        };
+        assert_eq!(retry_wait(&with("2")), Some(Duration::from_secs(2)));
+        assert_eq!(retry_wait(&with("30")), None);
+        assert_eq!(retry_wait(&http::HeaderMap::new()), Some(DEFAULT_RETRY_WAIT));
+    }
+
+    #[tokio::test]
+    async fn an_upstream_cut_off_mid_stream_ends_with_an_error_event_and_is_settled_once() {
+        let settled = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&settled);
+        let settle: Settle = Box::new(move |usage| {
+            sink.lock().unwrap().push(usage);
+            Box::pin(async {})
+        });
+        let start = Bytes::from_static(
+            b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":200,\"output_tokens\":1}}}\n\n",
+        );
+        let inner = futures_util::stream::iter(vec![Ok(start.clone()), Err(LlmError::Streaming("reset".to_owned()))]);
+        let mut stream = PassthroughStream::new(Box::pin(inner), 1000, settle);
+
+        let mut items = Vec::new();
+        while let Some(item) = stream.next().await {
+            items.push(item.unwrap());
+        }
+        drop(stream);
+
+        assert_eq!(items[0], start);
+        assert_eq!(items[1], Bytes::from_static(INTERRUPTED_EVENT.as_bytes()));
+        assert_eq!(items.len(), 2);
+        let settled = settled.lock().unwrap().clone();
+        assert_eq!(settled.len(), 1);
+        // Charged what the upstream reported, not the 1000 token estimate
+        assert_eq!(settled[0].prompt_tokens, 200);
     }
 
     #[test]

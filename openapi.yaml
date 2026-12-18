@@ -745,8 +745,14 @@ paths:
         failed over to another provider. Auth, rate limits, guardrails,
         routing, and billing apply as for every request, and usage is metered
         from the upstream response including `cache_creation_input_tokens`
-        (billed at 1.25x the input rate) and `cache_read_input_tokens` (billed
-        at 0.1x). A request that resolves to any other provider is translated
+        (billed at 1.25x the input rate, 2x for the one hour cache) and
+        `cache_read_input_tokens` (billed at 0.1x), and web search requests per use.
+        Managed keys forward only meterable `anthropic-beta` flags and refuse
+        unbillable features (code execution, MCP servers, premium service tiers,
+        unpriced web search) with a 400. On a managed key, upstream authentication,
+        permission, and billing failures are returned as a generic 502 or 503.
+        A 429, 529, or 5xx is retried once before it is returned. A body that
+        repeats a top-level field is refused. A request that resolves to any other provider is translated
         to that provider's API
       tags: [LLM]
       security:

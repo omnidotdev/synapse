@@ -331,6 +331,8 @@ pub fn openai_chunk_to_events(chunk: &OpenAiStreamChunk) -> Vec<StreamEvent> {
             total_tokens: usage.total_tokens,
             cache_write_tokens: 0,
             cache_read_tokens: 0,
+            cache_write_1h_tokens: 0,
+            web_search_requests: 0,
             cost: None,
         }));
     }
@@ -464,6 +466,8 @@ impl From<OpenAiResponse> for CompletionResponse {
                 total_tokens: u.total_tokens,
                 cache_write_tokens: 0,
                 cache_read_tokens: 0,
+                cache_write_1h_tokens: 0,
+                web_search_requests: 0,
                 cost: None,
             }),
         }

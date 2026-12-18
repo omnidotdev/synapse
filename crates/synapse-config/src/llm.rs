@@ -20,6 +20,22 @@ pub struct LlmConfig {
     /// Smart model routing configuration
     #[serde(default)]
     pub routing: RoutingConfig,
+    /// Per-use prices of provider-side tools, billed on top of tokens
+    #[serde(default)]
+    pub server_tools: ServerToolPricing,
+}
+
+/// What the provider charges per use of its server-side tools
+///
+/// A managed request that uses a priced tool is billed for each use. A managed
+/// request for a tool with no price here is refused rather than served unmetered
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerToolPricing {
+    /// Cost in US dollars of one web search request (Anthropic bills $10 per
+    /// 1000 searches, so `0.01`)
+    #[serde(default)]
+    pub web_search_usd_per_request: Option<f64>,
 }
 
 /// Configuration for a single LLM provider

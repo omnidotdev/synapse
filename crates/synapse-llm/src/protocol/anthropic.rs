@@ -190,16 +190,70 @@ pub enum AnthropicResponseBlock {
 }
 
 /// Anthropic token usage
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AnthropicUsage {
     /// Input tokens (absent from some `message_delta` usage payloads)
     #[serde(default)]
     pub input_tokens: u32,
     /// Output tokens
+    #[serde(default)]
     pub output_tokens: u32,
+    /// Prompt tokens written to the prompt cache (upstream responses only)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u32>,
+    /// Prompt tokens read from the prompt cache (upstream responses only)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u32>,
+    /// Cache writes by lifetime (upstream responses only)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation: Option<AnthropicCacheCreation>,
+    /// Server tool use (upstream responses only)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_tool_use: Option<AnthropicServerToolUse>,
     /// What the request cost through the gateway (gateway responses only)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synapse_cost: Option<crate::types::RequestCost>,
+}
+
+/// Cache writes by lifetime
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnthropicCacheCreation {
+    /// Tokens written to the one hour cache
+    #[serde(default)]
+    pub ephemeral_1h_input_tokens: u32,
+}
+
+/// Server tool use reported in usage
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnthropicServerToolUse {
+    /// Web search requests run
+    #[serde(default)]
+    pub web_search_requests: u32,
+}
+
+impl AnthropicUsage {
+    /// The internal usage this reports, cache and tool use included
+    pub fn to_usage(&self, input_tokens: u32) -> crate::types::Usage {
+        let cache_write_tokens = self.cache_creation_input_tokens.unwrap_or(0);
+        let cache_read_tokens = self.cache_read_input_tokens.unwrap_or(0);
+        crate::types::Usage {
+            prompt_tokens: input_tokens,
+            completion_tokens: self.output_tokens,
+            total_tokens: input_tokens
+                .saturating_add(self.output_tokens)
+                .saturating_add(cache_write_tokens)
+                .saturating_add(cache_read_tokens),
+            cache_write_tokens,
+            cache_read_tokens,
+            cache_write_1h_tokens: self
+                .cache_creation
+                .as_ref()
+                .map_or(0, |cache| cache.ephemeral_1h_input_tokens)
+                .min(cache_write_tokens),
+            web_search_requests: self.server_tool_use.as_ref().map_or(0, |tool| tool.web_search_requests),
+            cost: None,
+        }
+    }
 }
 
 // -- Streaming types --

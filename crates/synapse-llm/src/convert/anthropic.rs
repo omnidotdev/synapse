@@ -10,7 +10,7 @@ use crate::protocol::anthropic::{
 use crate::types::{
     Choice, ChoiceMessage, CompletionParams, CompletionRequest, CompletionResponse, Content, ContentPart, FinishReason,
     FunctionCall, FunctionDefinition, Message, Role, StreamDelta, StreamEvent, StreamFunctionCall, StreamToolCall,
-    ToolCall, ToolChoice, ToolChoiceFunction, ToolChoiceMode, ToolDefinition, Usage,
+    ToolCall, ToolChoice, ToolChoiceFunction, ToolChoiceMode, ToolDefinition,
 };
 
 /// Default max tokens when not specified (Anthropic requires this field)
@@ -571,14 +571,7 @@ impl From<AnthropicResponse> for CompletionResponse {
                 message,
                 finish_reason,
             }],
-            usage: Some(Usage {
-                prompt_tokens: resp.usage.input_tokens,
-                completion_tokens: resp.usage.output_tokens,
-                total_tokens: resp.usage.input_tokens + resp.usage.output_tokens,
-                cache_write_tokens: 0,
-                cache_read_tokens: 0,
-                cost: None,
-            }),
+            usage: Some(resp.usage.to_usage(resp.usage.input_tokens)),
         }
     }
 }
@@ -630,6 +623,7 @@ impl From<CompletionResponse> for AnthropicResponse {
                 input_tokens: usage.prompt_tokens,
                 output_tokens: usage.completion_tokens,
                 synapse_cost: usage.cost,
+                ..AnthropicUsage::default()
             },
         }
     }
@@ -658,6 +652,9 @@ pub struct AnthropicStreamState {
     /// Input tokens reported by `message_start`, used when the final
     /// `message_delta` usage reports output tokens only
     input_tokens: u32,
+    /// Cache and tool use reported by `message_start`, billed with the final
+    /// usage
+    start_usage: AnthropicUsage,
 }
 
 impl AnthropicStreamState {
@@ -686,6 +683,7 @@ impl AnthropicStreamState {
     }
 
     /// Convert an Anthropic stream event to internal stream events
+    #[allow(clippy::too_many_lines)]
     pub fn convert_event(&mut self, event: &AnthropicStreamEvent) -> Vec<StreamEvent> {
         match event {
             AnthropicStreamEvent::MessageStart { message } => match &message.usage {
@@ -693,6 +691,7 @@ impl AnthropicStreamState {
                 // still billed for the prompt Anthropic already charged
                 Some(usage) => {
                     self.input_tokens = usage.input_tokens;
+                    self.start_usage = usage.clone();
                     vec![StreamEvent::PromptTokens(usage.input_tokens)]
                 }
                 None => Vec::new(),
@@ -776,14 +775,28 @@ impl AnthropicStreamState {
 
                 if let Some(usage) = usage {
                     let input_tokens = usage.input_tokens.max(self.input_tokens);
-                    events.push(StreamEvent::Usage(Usage {
-                        prompt_tokens: input_tokens,
-                        completion_tokens: usage.output_tokens,
-                        total_tokens: input_tokens + usage.output_tokens,
-                        cache_write_tokens: 0,
-                        cache_read_tokens: 0,
-                        cost: None,
-                    }));
+                    // The final usage repeats what it reports and leaves out the
+                    // rest, which `message_start` reported
+                    let merged = AnthropicUsage {
+                        input_tokens,
+                        output_tokens: usage.output_tokens,
+                        cache_creation_input_tokens: usage
+                            .cache_creation_input_tokens
+                            .or(self.start_usage.cache_creation_input_tokens),
+                        cache_read_input_tokens: usage
+                            .cache_read_input_tokens
+                            .or(self.start_usage.cache_read_input_tokens),
+                        cache_creation: usage
+                            .cache_creation
+                            .clone()
+                            .or_else(|| self.start_usage.cache_creation.clone()),
+                        server_tool_use: usage
+                            .server_tool_use
+                            .clone()
+                            .or_else(|| self.start_usage.server_tool_use.clone()),
+                        synapse_cost: None,
+                    };
+                    events.push(StreamEvent::Usage(merged.to_usage(input_tokens)));
                 }
 
                 events
@@ -853,6 +866,7 @@ pub fn internal_to_anthropic_stream_events(
                     input_tokens: usage.prompt_tokens,
                     output_tokens: usage.completion_tokens,
                     synapse_cost: usage.cost,
+                    ..AnthropicUsage::default()
                 }),
             }]
         }
@@ -1017,6 +1031,62 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_translated_response_carries_its_cache_tokens() {
+        let resp: AnthropicResponse = serde_json::from_value(serde_json::json!({
+            "id": "m", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "content": [], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 20, "cache_creation_input_tokens": 300,
+                "cache_read_input_tokens": 4000, "cache_creation": {"ephemeral_1h_input_tokens": 100},
+                "server_tool_use": {"web_search_requests": 2}}
+        }))
+        .unwrap();
+        let usage = CompletionResponse::from(resp).usage.unwrap();
+        assert_eq!(
+            (
+                usage.prompt_tokens,
+                usage.cache_write_tokens,
+                usage.cache_write_1h_tokens,
+                usage.cache_read_tokens,
+                usage.web_search_requests,
+                usage.total_tokens
+            ),
+            (10, 300, 100, 4000, 2, 4330)
+        );
+    }
+
+    #[test]
+    fn a_translated_stream_bills_the_cache_tokens_from_message_start() {
+        let mut state = AnthropicStreamState::new();
+        let events = sse(
+            &mut state,
+            &[
+                serde_json::json!({"type": "message_start", "message": {"id": "m", "type": "message",
+                    "role": "assistant", "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 100, "cache_creation_input_tokens": 7,
+                        "cache_read_input_tokens": 90, "output_tokens": 1}}}),
+                serde_json::json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 42}}),
+            ],
+        );
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Usage(u) => Some(u.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            (
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.cache_write_tokens,
+                usage.cache_read_tokens
+            ),
+            (100, 42, 7, 90)
+        );
     }
 
     #[test]

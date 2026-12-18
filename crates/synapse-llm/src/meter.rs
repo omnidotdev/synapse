@@ -119,6 +119,8 @@ impl UsageTally {
             total_tokens: prompt_tokens.saturating_add(completion_tokens),
             cache_write_tokens: 0,
             cache_read_tokens: 0,
+            cache_write_1h_tokens: 0,
+            web_search_requests: 0,
             cost: None,
         }
     }
@@ -139,6 +141,8 @@ impl UsageTally {
             total_tokens: prompt_tokens.saturating_add(completion_tokens),
             cache_write_tokens: 0,
             cache_read_tokens: 0,
+            cache_write_1h_tokens: 0,
+            web_search_requests: 0,
             cost: None,
         }
     }
@@ -343,6 +347,8 @@ mod tests {
             total_tokens: prompt_tokens + completion_tokens,
             cache_write_tokens: 0,
             cache_read_tokens: 0,
+            cache_write_1h_tokens: 0,
+            web_search_requests: 0,
             cost: None,
         })
     }
