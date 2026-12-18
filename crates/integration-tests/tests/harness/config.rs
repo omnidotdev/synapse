@@ -41,6 +41,7 @@ impl ConfigBuilder {
                 auth: None,
                 cache: None,
                 guardrails: None,
+                ai_samples: None,
             },
         }
     }

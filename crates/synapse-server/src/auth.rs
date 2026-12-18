@@ -194,8 +194,12 @@ async fn resolve_vault_keys(
 /// API-key auth in front of them refused every call
 const GATEWAY_SECRET_ROUTES: &[&str] = &["/internal/invalidate-key", "/webhooks/entitlements"];
 
+/// Webhooks that authenticate each delivery by its own signature (checked
+/// by their handlers): Vortex asking to erase a user's AI training samples
+const SIGNED_WEBHOOK_ROUTES: &[&str] = &[crate::ai_samples::ERASURE_WEBHOOK_PATH];
+
 fn is_gateway_secret_route(path: &str) -> bool {
-    GATEWAY_SECRET_ROUTES.contains(&path)
+    GATEWAY_SECRET_ROUTES.contains(&path) || SIGNED_WEBHOOK_ROUTES.contains(&path)
 }
 
 #[cfg(test)]
@@ -206,6 +210,8 @@ mod tests {
     fn only_the_gateway_secret_routes_skip_api_key_auth() {
         assert!(is_gateway_secret_route("/internal/invalidate-key"));
         assert!(is_gateway_secret_route("/webhooks/entitlements"));
+        assert!(is_gateway_secret_route("/webhooks/ai-samples"));
+        assert!(!is_gateway_secret_route("/webhooks/ai-samples/x"));
         assert!(!is_gateway_secret_route("/internal/invalidate-key/x"));
         assert!(!is_gateway_secret_route("/internal/other"));
         assert!(!is_gateway_secret_route("/v1/chat/completions"));

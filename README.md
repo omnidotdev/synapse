@@ -77,6 +77,67 @@ Managed keys (billed to Omni's provider key) are limited to what the gateway can
 
 Upstream request errors (400, 413, 422, 429, 529) are returned with their status and body; on a managed key, authentication, permission, billing (by status or error type), and other upstream failures are returned as a generic 502 or 503 with the detail logged. A 429, 529, or 5xx that asks to be retried within 10 seconds is retried once on the same provider before the caller sees anything; a passthrough is never failed over to another provider and bypasses the opt-in response cache. A request that resolves to any other provider is translated to that provider's API as before.
 
+## AI Training Samples
+
+Omni users can turn on "Help improve Omni's AI" for their account (it is off by default). Synapse keeps the prompts and responses of those users only, and deletes them when the user turns the setting off or deletes their account.
+
+### What products send
+
+A product calling `/v1/messages` or `/v1/chat/completions` on behalf of a signed-in user forwards that user's own Gatekeeper access token in the `x-omni-user-token` header, alongside its Synapse API key:
+
+```sh
+curl https://synapse.omni.dev/v1/messages \
+  -H "Authorization: Bearer $SYNAPSE_API_KEY" \
+  -H "x-omni-user-token: $USER_ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "auto", "max_tokens": 512, "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+Send the header on every request for a signed-in user, whether or not they opted in: Synapse decides. Omit it for requests that are not made for a user (background jobs, system prompts). The header never affects the response, is removed before the request reaches any model provider, and is never logged or stored.
+
+### How consent is checked
+
+Consent is never taken from the request body or from a product. A JWT must carry a valid Gatekeeper signature, issuer, and expiry, and its `https://manifold.omni.dev/@omni/claims/ai_training` claim must be `true`. Synapse then confirms the claim live at Gatekeeper's userinfo endpoint (an opaque token is checked there alone), so a withdrawal takes effect before the token expires. Decisions are cached for about a minute. Verification and storage run in the background after the response, so capture never slows down or fails a request.
+
+### What is stored
+
+One JSON object per successful completion (streamed or not), at `v1/{user id}/{YYYY}/{MM}/{DD}/{id}.json` in a private bucket:
+
+```json
+{
+  "schema": "omni-ai-sample/v1",
+  "id": "4f0c...",
+  "subject": "<user id>",
+  "product": "facet",
+  "model": "claude-sonnet-5-5",
+  "endpoint": "messages",
+  "capturedAt": "2026-12-18T09:08:07Z",
+  "prompt": { "system": "...", "messages": [], "tools": [] },
+  "output": { "content": [], "stopReason": "end_turn" }
+}
+```
+
+`output` is `{ "message", "finishReason" }` for `chat.completions`. Images, audio, files, and documents in the prompt are replaced with a placeholder such as `{"type":"image","omitted":true}`, and extended thinking is left out of both the prompt and the output. A request served through the [Anthropic passthrough](#anthropic-passthrough) is captured the same way, from the body it forwarded and the response Anthropic sent back (JSON or SSE), without changing a byte the caller receives. Nothing else is kept: no API keys, IP addresses, headers, or billing data. Failed requests, streams that end early, and samples over 1 MiB are skipped.
+
+### Erasure
+
+Vortex delivers consent and account events to `POST /webhooks/ai-samples` (CloudEvents envelope mode, HMAC-SHA256 hex of the raw body in `x-vortex-signature`). A `platform.consent.changed` event withdrawing `ai_training`, or a `gatekeeper.user.deleted` event, deletes every sample of that user, then repeats the deletion about two minutes later to catch a capture that was still in progress. A storage error answers `500` so the delivery is retried.
+
+### Configuration
+
+Set in the `[ai_samples]` section of the config (see `config/synapse.prod.toml`). Capture is off unless all of storage, `GATEKEEPER_URL`, and the webhook secret are set; Synapse boots normally without them.
+
+| Variable | Purpose |
+| --- | --- |
+| `AI_SAMPLES_S3_ENDPOINT` | S3-compatible endpoint (path-style), e.g. `http://rustfs:9000` |
+| `AI_SAMPLES_S3_BUCKET` | Private bucket the samples are written to |
+| `AI_SAMPLES_S3_ACCESS_KEY_ID` | Bucket access key id |
+| `AI_SAMPLES_S3_SECRET_ACCESS_KEY` | Bucket secret access key |
+| `AI_SAMPLES_S3_REGION` | Signing region (optional, default `us-east-1`) |
+| `AI_SAMPLES_WEBHOOK_SECRET` | HMAC secret of the Vortex erasure subscription |
+| `GATEKEEPER_URL` | Gatekeeper base URL, e.g. `https://identity.omni.dev` (also the expected token issuer) |
+| `OMNI_CLAIMS_NAMESPACE` | Consent claim namespace (optional, default `https://manifold.omni.dev/@omni/claims`) |
+
 ## Development
 
 ### Prerequisites

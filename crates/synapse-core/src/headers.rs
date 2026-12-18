@@ -107,7 +107,7 @@ impl AsRef<HeaderValue> for ValidHeaderValue {
 pub struct HeaderPattern(pub Regex);
 
 /// Headers that must never be forwarded to downstream providers
-static DENY_LIST: OnceLock<[HeaderName; 21]> = OnceLock::new();
+static DENY_LIST: OnceLock<[HeaderName; 22]> = OnceLock::new();
 
 /// Get the header deny list
 pub fn get_deny_list() -> &'static [HeaderName] {
@@ -134,6 +134,9 @@ pub fn get_deny_list() -> &'static [HeaderName] {
             header::SEC_WEBSOCKET_ACCEPT,
             header::SEC_WEBSOCKET_PROTOCOL,
             header::SEC_WEBSOCKET_EXTENSIONS,
+            // The end user's identity token, forwarded by products for AI
+            // sample consent only
+            HeaderName::from_static("x-omni-user-token"),
         ]
     })
 }

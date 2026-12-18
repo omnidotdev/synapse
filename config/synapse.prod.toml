@@ -490,6 +490,29 @@ detect = ["ssn", "credit_card"]
 action = "warn"
 
 # ------------------------------------
+# AI Training Samples
+# ------------------------------------
+
+# Prompts and responses are kept only for end users who turned on "Help
+# improve Omni's AI": products forward the user's own identity token in
+# `x-omni-user-token`, and the gateway verifies it against Gatekeeper (JWKS
+# signature, then the live userinfo endpoint) before anything is stored. A
+# withdrawal or account deletion arrives from Vortex at
+# POST /webhooks/ai-samples and erases the user's samples. Any unset variable
+# disables capture, and the gateway boots normally without them
+[ai_samples]
+gatekeeper_url = "{{ env.GATEKEEPER_URL | default("") }}"
+claims_namespace = "{{ env.OMNI_CLAIMS_NAMESPACE | default("https://manifold.omni.dev/@omni/claims") }}"
+webhook_secret = "{{ env.AI_SAMPLES_WEBHOOK_SECRET | default("") }}"
+
+[ai_samples.storage]
+endpoint = "{{ env.AI_SAMPLES_S3_ENDPOINT | default("") }}"
+bucket = "{{ env.AI_SAMPLES_S3_BUCKET | default("") }}"
+access_key_id = "{{ env.AI_SAMPLES_S3_ACCESS_KEY_ID | default("") }}"
+secret_access_key = "{{ env.AI_SAMPLES_S3_SECRET_ACCESS_KEY | default("") }}"
+region = "{{ env.AI_SAMPLES_S3_REGION | default("us-east-1") }}"
+
+# ------------------------------------
 # Telemetry
 # ------------------------------------
 

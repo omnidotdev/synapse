@@ -18,8 +18,10 @@ anyhow = "1.0.102"
 async-trait = "0.1.89"
 aws-config = { version = "1.8", features = ["behavior-version-latest"] }
 aws-credential-types = "1.2"
+aws-lc-rs = { version = "1.17", default-features = false, features = ["aws-lc-sys", "alloc"] }
 aws-sdk-bedrock = { version = "1.140", features = ["behavior-version-latest"] }
 aws-sdk-bedrockruntime = { version = "1.129", features = ["behavior-version-latest"] }
+aws-sigv4 = "1.4"
 aws-smithy-runtime-api = "1.11"
 aws-smithy-types = "1.4"
 axum = { version = "0.8.8", features = ["macros"] }
@@ -38,6 +40,7 @@ fast-glob = "1.0.1"
 futures = "0.3.32"
 futures-util = "0.3.32"
 governor = { version = "0.10", features = ["std", "jitter"] }
+hex = "0.4.3"
 http = "1.4.0"
 http-body = "1.0.1"
 http-body-util = "0.1"

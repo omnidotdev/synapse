@@ -7,7 +7,9 @@ publish = false
 
 [dev-dependencies]
 anyhow.workspace = true
+aws-lc-rs.workspace = true
 axum = { workspace = true, features = ["multipart"] }
+base64.workspace = true
 bytes = "1"
 futures.workspace = true
 indexmap.workspace = true
