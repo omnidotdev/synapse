@@ -531,7 +531,15 @@ async fn a_managed_caller_never_sees_an_upstream_account_error() {
             502,
         ),
         (403, error_body("permission_error", "organization disabled"), 502),
-        (400, error_body("billing_error", "Your credit balance is too low"), 502),
+        (400, error_body("billing_error", "payment method declined"), 502),
+        (
+            400,
+            error_body(
+                "invalid_request_error",
+                "Your credit balance is too low to access the API",
+            ),
+            503,
+        ),
         (500, error_body("api_error", "internal at 10.0.0.7"), 503),
     ] {
         let (got, text) = managed_error(status, body).await;
@@ -543,6 +551,28 @@ async fn a_managed_caller_never_sees_an_upstream_account_error() {
             "{text}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_byok_caller_sees_a_low_balance_error_verbatim() {
+    let (anthropic, openai) = (MockServer::start().await, MockServer::start().await);
+    let body = error_body("invalid_request_error", "Your credit balance is too low");
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(400).set_body_raw(body.clone(), "application/json"))
+        .mount(&anthropic)
+        .await;
+    let app = router(&anthropic, &openai, None, RequestContext::empty()).await;
+
+    let (status, _, got) = body_of(
+        app.oneshot(messages_request(rich_body("anthropic/claude-test", false)))
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(got, body.as_bytes());
 }
 
 #[tokio::test]

@@ -427,7 +427,7 @@ impl Attempt {
                 cost: None,
             });
         }
-        let (status, kind) = if status.is_server_error() && !account_problem {
+        let (status, kind) = if (status.is_server_error() && !account_problem) || is_low_balance(status, &body) {
             (http::StatusCode::SERVICE_UNAVAILABLE, "overloaded_error")
         } else {
             (http::StatusCode::BAD_GATEWAY, "api_error")
@@ -564,15 +564,32 @@ fn is_account_problem(status: http::StatusCode, body: &[u8]) -> bool {
     if matches!(status.as_u16(), 401..=403) {
         return true;
     }
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|body| {
-            body.get("error")?
-                .get("type")?
-                .as_str()
-                .map(|kind| ACCOUNT_ERROR_TYPES.contains(&kind))
-        })
-        .unwrap_or(false)
+    is_low_balance(status, body)
+        || serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|body| {
+                body.get("error")?
+                    .get("type")?
+                    .as_str()
+                    .map(|kind| ACCOUNT_ERROR_TYPES.contains(&kind))
+            })
+            .unwrap_or(false)
+}
+
+/// Whether an upstream 400 reports Omni's credit balance as too low, which
+/// Anthropic sends as an `invalid_request_error`. Only the upstream's own
+/// error message is read, never anything the caller sent
+fn is_low_balance(status: http::StatusCode, body: &[u8]) -> bool {
+    status == http::StatusCode::BAD_REQUEST
+        && serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|body| {
+                body.get("error")?
+                    .get("message")?
+                    .as_str()
+                    .map(|message| message.to_ascii_lowercase().contains("credit balance"))
+            })
+            .unwrap_or(false)
 }
 
 /// How long to wait before the one retry, `None` when the upstream asks for
@@ -1080,10 +1097,18 @@ mod tests {
             status(400),
             br#"{"type":"error","error":{"type":"billing_error","message":"x"}}"#
         ));
-        // The message is never sniffed
+        // Anthropic reports a low balance as a plain request error
+        assert!(is_account_problem(
+            status(400),
+            br#"{"type":"error","error":{"type":"invalid_request_error","message":"Your Credit Balance is too low"}}"#
+        ));
         assert!(!is_account_problem(
             status(400),
-            br#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low"}}"#
+            br#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens is too large"}}"#
+        ));
+        assert!(!is_account_problem(
+            status(429),
+            br#"{"type":"error","error":{"type":"rate_limit_error","message":"credit balance"}}"#
         ));
         assert!(!is_account_problem(status(400), b"not json"));
     }
