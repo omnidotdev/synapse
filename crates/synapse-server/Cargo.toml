@@ -9,10 +9,18 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
+aws-credential-types.workspace = true
+aws-lc-rs.workspace = true
+aws-sigv4.workspace = true
+aws-smithy-runtime-api.workspace = true
 axum.workspace = true
 axum-server.workspace = true
+base64.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 http.workspace = true
+jiff.workspace = true
 jwt-compact.workspace = true
 mini-moka.workspace = true
 reqwest.workspace = true
@@ -39,13 +47,13 @@ tokio-util.workspace = true
 tower.workspace = true
 tower-http = { workspace = true, features = ["cors", "trace"] }
 tracing.workspace = true
+url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 synapse-cache = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tower = { workspace = true, features = ["util"] }
-url.workspace = true
 wiremock = "0.6"
 
 [lints]

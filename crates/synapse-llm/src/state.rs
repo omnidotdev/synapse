@@ -100,6 +100,8 @@ pub(crate) struct LlmStateInner {
     /// Response cache (cache feature only)
     #[cfg(feature = "cache")]
     pub(crate) response_cache: Option<synapse_cache::ResponseCache>,
+    /// Receives successful exchanges for opt-in AI training sample capture
+    pub(crate) sample_sink: Option<Arc<dyn crate::capture::SampleSink>>,
 }
 
 impl LlmState {
@@ -639,6 +641,7 @@ impl LlmState {
                 billing_client: None,
                 #[cfg(feature = "cache")]
                 response_cache: None,
+                sample_sink: None,
             }),
         })
     }
@@ -727,6 +730,24 @@ impl LlmState {
         Arc::get_mut(&mut self.inner)
             .expect("set_response_cache must be called before state is shared")
             .response_cache = Some(cache);
+    }
+
+    /// Attach a sink for opt-in AI training sample capture
+    ///
+    /// Must be called before the state is shared with handlers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called after the inner `Arc` has been cloned
+    pub fn set_sample_sink(&mut self, sink: Arc<dyn crate::capture::SampleSink>) {
+        Arc::get_mut(&mut self.inner)
+            .expect("set_sample_sink must be called before state is shared")
+            .sample_sink = Some(sink);
+    }
+
+    /// The installed sample sink, if any
+    pub(crate) fn sample_sink(&self) -> Option<&Arc<dyn crate::capture::SampleSink>> {
+        self.inner.sample_sink.as_ref()
     }
 
     /// List all available models across providers

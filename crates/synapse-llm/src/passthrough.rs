@@ -604,7 +604,7 @@ fn retry_wait(headers: &http::HeaderMap) -> Option<Duration> {
 }
 
 /// Whether a response is an SSE stream
-fn is_event_stream(headers: &http::HeaderMap) -> bool {
+pub fn is_event_stream(headers: &http::HeaderMap) -> bool {
     headers
         .get(http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
