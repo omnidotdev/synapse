@@ -67,6 +67,16 @@ curl http://localhost:6000/v1/chat/completions \
 
 Works with existing OpenAI and Anthropic SDKs, just point `base_url` at your Synapse instance.
 
+### Anthropic passthrough
+
+`POST /v1/messages` is a native passthrough when the model resolves to an Anthropic upstream. The request body is forwarded unchanged (only `model` is rewritten, and only when routing resolved a different upstream model id) with the `anthropic-version` and `anthropic-beta` request headers, and the response is returned unchanged, SSE bytes included. Prompt caching (`cache_control`, array `system`), extended thinking, `output_config`, `fallbacks`, tool fields such as `strict` and `eager_input_streaming`, and beta features all reach Anthropic as sent. No other client header is forwarded, and the upstream key is always the managed or BYOK key Synapse resolved for the request.
+
+Auth, rate limits, guardrails, model routing, and telemetry apply as usual. Usage is read from the upstream response (JSON or SSE, whichever the upstream sent) and metered like any other request. Cache writes (`cache_creation_input_tokens`) are priced at 1.25x the model's input rate (2x for the one hour cache) and cache reads (`cache_read_input_tokens`) at 0.1x. Web search requests (`server_tool_use.web_search_requests`) are billed per use at `[llm.server_tools] web_search_usd_per_request` (for example `0.01`).
+
+Managed keys (billed to Omni's provider key) are limited to what the gateway can meter: requests for the web search tool (until a price is configured; its `max_uses` is held up front), code execution, MCP servers, a `service_tier` other than `auto` or `standard_only`, a non-standard `speed`, an `inference_geo` other than `global`, or an `anthropic-beta` that changes the price or enables an unbilled feature (`context-1m`, `files-api`, `code-execution`, `mcp-client`, `fast-mode`, `skills`) are refused with a 400. BYOK requests forward every beta flag and tool. Request bodies that repeat a field at any depth, or whose `max_tokens` is not a whole number, are refused.
+
+Upstream request errors (400, 413, 422, 429, 529) are returned with their status and body; on a managed key, authentication, permission, billing (by status or error type), and other upstream failures are returned as a generic 502 or 503 with the detail logged. A 429, 529, or 5xx that asks to be retried within 10 seconds is retried once on the same provider before the caller sees anything; a passthrough is never failed over to another provider and bypasses the opt-in response cache. A request that resolves to any other provider is translated to that provider's API as before.
+
 ## Development
 
 ### Prerequisites

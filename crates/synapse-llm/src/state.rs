@@ -30,9 +30,9 @@ pub(crate) type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, LlmE
 /// settled once it is served or released when it is not (nothing without the
 /// billing feature)
 #[cfg(feature = "billing")]
-type Held = Option<(synapse_billing::Reservation, crate::tab::SpendTab)>;
+pub(crate) type Held = Option<(synapse_billing::Reservation, crate::tab::SpendTab)>;
 #[cfg(not(feature = "billing"))]
-type Held = ();
+pub(crate) type Held = ();
 
 /// The provider and model that served a request
 ///
@@ -46,7 +46,7 @@ pub(crate) struct Served {
 }
 
 impl Served {
-    fn new(provider: &str, model: &str) -> Self {
+    pub(crate) fn new(provider: &str, model: &str) -> Self {
         Self {
             provider: provider.to_owned(),
             model: model.to_owned(),
@@ -84,6 +84,8 @@ pub(crate) struct LlmStateInner {
     pub(crate) managed_keys: HashMap<String, SecretString>,
     /// Markup applied to upstream cost for managed usage
     pub(crate) margins: MarginPolicy,
+    /// Price of one web search request, when the gateway bills it
+    pub(crate) web_search_usd: Option<f64>,
     /// Chat models each product-scoped key may use
     pub(crate) product_policies: ProductPolicies,
     /// Routing strategies per product with a policy, configured with only the
@@ -128,12 +130,7 @@ impl LlmState {
         #[cfg_attr(not(feature = "billing"), allow(unused_mut))] mut request: CompletionRequest,
         mut context: RequestContext,
     ) -> Result<CompletionResponse, LlmError> {
-        // A card-verified free account is served the product's free model
-        #[cfg(feature = "billing")]
-        self.hold_free_allowance_to_free_model(&mut request, &context).await;
-
-        let (provider_name, model_id, provider, explicit_provider) =
-            self.resolve_provider(&request.model, &request, &context).await?;
+        let (provider_name, model_id, provider, explicit_provider) = self.resolve_for(&mut request, &context).await?;
 
         // Resolve API key based on billing mode
         self.resolve_api_key_for_request(&mut context, &provider_name)?;
@@ -146,7 +143,7 @@ impl LlmState {
         let held: Held = {
             bound_managed_output(&mut request, &context);
             let stages = self.serving_candidates(&context, &provider_name, &model_id, explicit_provider, false);
-            self.admit_managed(&mut context, &stages, &request).await?
+            self.admit_managed(&mut context, &stages, &request, 0.0).await?
         };
         #[cfg(not(feature = "billing"))]
         let held: Held = ();
@@ -249,7 +246,13 @@ impl LlmState {
     /// all are billed the same way: usage events, the attempt's charge on the
     /// request's tab (settled once against its reservation), and the
     /// dashboard usage report
-    fn record_served_usage(&self, context: &RequestContext, provider_name: &str, model_id: &str, usage: &Usage) {
+    pub(crate) fn record_served_usage(
+        &self,
+        context: &RequestContext,
+        provider_name: &str,
+        model_id: &str,
+        usage: &Usage,
+    ) {
         // Record usage for billing
         #[cfg(feature = "billing")]
         if let Some(ref recorder) = self.inner.usage_recorder {
@@ -258,10 +261,10 @@ impl LlmState {
                 context,
                 provider_name,
                 model_id,
-                usage.prompt_tokens,
-                usage.completion_tokens,
+                usage,
                 &self.inner.model_registry,
                 &self.inner.margins,
+                self.inner.web_search_usd,
             );
         }
 
@@ -294,7 +297,7 @@ impl LlmState {
             modality: synapse_core::Modality::Completion,
             provider: provider_name.to_owned(),
             model: model_id.to_owned(),
-            input_tokens: usage.prompt_tokens,
+            input_tokens: usage.prompt_total(),
             output_tokens: usage.completion_tokens,
             charged_usd: self
                 .request_cost(context, provider_name, model_id, usage)
@@ -311,7 +314,7 @@ impl LlmState {
     /// billed (no billing identity), or nothing can price it. A BYOK request
     /// costs the caller nothing here: they pay their provider directly
     #[cfg_attr(not(feature = "billing"), allow(clippy::unused_self))]
-    fn request_cost(
+    pub(crate) fn request_cost(
         &self,
         context: &RequestContext,
         provider_name: &str,
@@ -328,6 +331,7 @@ impl LlmState {
                     provider_name,
                     model_id,
                     usage,
+                    self.inner.web_search_usd,
                 )
             };
             priced(provider_name, model_id).or_else(|| {
@@ -418,13 +422,8 @@ impl LlmState {
         #[cfg_attr(not(feature = "billing"), allow(unused_mut))] mut request: CompletionRequest,
         mut context: RequestContext,
     ) -> Result<(String, EventStream), LlmError> {
-        // A card-verified free account is served the product's free model
-        #[cfg(feature = "billing")]
-        self.hold_free_allowance_to_free_model(&mut request, &context).await;
-
+        let (provider_name, model_id, provider, explicit_provider) = self.resolve_for(&mut request, &context).await?;
         let original_model = request.model.clone();
-        let (provider_name, model_id, provider, explicit_provider) =
-            self.resolve_provider(&request.model, &request, &context).await?;
 
         // Resolve API key based on billing mode
         self.resolve_api_key_for_request(&mut context, &provider_name)?;
@@ -440,7 +439,7 @@ impl LlmState {
         let held: Held = {
             bound_managed_output(&mut request, &context);
             let stages = self.serving_candidates(&context, &provider_name, &model_id, explicit_provider, cascade);
-            self.admit_managed(&mut context, &stages, &request).await?
+            self.admit_managed(&mut context, &stages, &request, 0.0).await?
         };
         #[cfg(not(feature = "billing"))]
         let held: Held = ();
@@ -516,7 +515,12 @@ impl LlmState {
     /// Settle a served stream's usage: the usage events, the reservation
     /// (at everything the request billed), and the dashboard usage report
     #[cfg_attr(not(feature = "billing"), allow(unused_variables))]
-    fn stream_settlement(&self, context: &RequestContext, served: &Served, held: Held) -> crate::meter::Settle {
+    pub(crate) fn stream_settlement(
+        &self,
+        context: &RequestContext,
+        served: &Served,
+        held: Held,
+    ) -> crate::meter::Settle {
         let this = self.clone();
         let ctx = context.clone();
         let served = served.clone();
@@ -530,10 +534,10 @@ impl LlmState {
                         &ctx,
                         &served.provider,
                         &served.model,
-                        usage.prompt_tokens,
-                        usage.completion_tokens,
+                        &usage,
                         &inner.model_registry,
                         &inner.margins,
+                        inner.web_search_usd,
                     );
                 }
             }
@@ -605,6 +609,7 @@ impl LlmState {
         let health = ProviderHealthTracker::new(config.failover.circuit_breaker.clone());
         let failover = config.failover.clone();
         let routing_config = config.routing.clone();
+        let web_search_usd = config.server_tools.web_search_usd_per_request;
         let model_registry = ModelRegistry::from_config(&config.routing.models);
         let strategy_registry = StrategyRegistry::from_config(&config.routing);
         let router = ModelRouter::new(&config);
@@ -625,6 +630,7 @@ impl LlmState {
                 feedback,
                 managed_keys: HashMap::new(),
                 margins: MarginPolicy::default(),
+                web_search_usd,
                 product_policies: ProductPolicies::default(),
                 product_strategies: HashMap::new(),
                 #[cfg(feature = "billing")]
@@ -820,6 +826,30 @@ impl LlmState {
             Arc::clone(provider),
             true,
         ))
+    }
+
+    /// Hold a free account to its free model and resolve the request's
+    /// provider, unless the request was already through both (a passthrough
+    /// attempt that fell through to translation)
+    async fn resolve_for(
+        &self,
+        #[cfg_attr(not(feature = "billing"), allow(unused_mut))] request: &mut CompletionRequest,
+        context: &RequestContext,
+    ) -> Result<(String, String, Arc<dyn Provider>, bool), LlmError> {
+        if let Some(pre) = context.parts.extensions.get::<crate::passthrough::PreResolved>() {
+            return Ok((
+                pre.provider_name.clone(),
+                pre.model_id.clone(),
+                Arc::clone(&pre.provider),
+                pre.explicit_provider,
+            ));
+        }
+
+        // A card-verified free account is served the product's free model
+        #[cfg(feature = "billing")]
+        self.hold_free_allowance_to_free_model(request, context).await;
+
+        self.resolve_provider(&request.model, request, context).await
     }
 
     /// Resolve a model name and get the corresponding provider
@@ -1637,7 +1667,11 @@ impl LlmState {
     ///
     /// Returns `LlmError::InvalidRequest` when a BYOK caller has no key
     /// registered for the provider, or the provider cannot carry a caller key
-    fn resolve_api_key_for_request(&self, context: &mut RequestContext, provider_name: &str) -> Result<(), LlmError> {
+    pub(crate) fn resolve_api_key_for_request(
+        &self,
+        context: &mut RequestContext,
+        provider_name: &str,
+    ) -> Result<(), LlmError> {
         use synapse_core::BillingMode;
 
         context.api_key = match context.billing_identity.as_ref().map(|identity| &identity.mode) {
@@ -1872,6 +1906,18 @@ fn cache_scope(context: &RequestContext) -> Option<synapse_cache::CacheScope> {
     )
 }
 
+/// What the provider charged for one attempt: its tokens (cache reads and
+/// writes at their own rates) and its priced tool uses
+#[cfg(feature = "billing")]
+fn upstream_cost(profile: &synapse_routing::ModelProfile, usage: &Usage, web_search_usd: Option<f64>) -> f64 {
+    let tokens = profile.estimate_cost_with_cache(
+        usage.prompt_tokens as usize,
+        usage.completion_tokens as usize,
+        usage.cache(),
+    );
+    f64::from(usage.web_search_requests).mul_add(web_search_usd.unwrap_or(0.0), tokens)
+}
+
 /// What one served attempt cost the caller: the retail charge (rounded up to
 /// the ledger precision, exactly as it is deducted) and the upstream cost
 #[cfg(feature = "billing")]
@@ -1882,13 +1928,14 @@ fn attempt_cost(
     provider_name: &str,
     model_id: &str,
     usage: &Usage,
+    web_search_usd: Option<f64>,
 ) -> Option<RequestCost> {
     let identity = context.billing_identity.as_ref()?;
     if identity.mode != synapse_core::BillingMode::Managed {
         return Some(RequestCost::default());
     }
     let profile = registry.find(provider_name, model_id)?;
-    let upstream = profile.estimate_cost(usage.prompt_tokens as usize, usage.completion_tokens as usize);
+    let upstream = upstream_cost(profile, usage, web_search_usd);
     let margin = margins.resolve(Some(&identity.app_id), identity.plan.as_deref(), provider_name);
     Some(RequestCost::new(
         synapse_billing::round_up_to_ledger_precision(upstream * margin),
@@ -1909,7 +1956,7 @@ pub(crate) const DEFAULT_MANAGED_MAX_TOKENS: u32 = 4096;
 /// limit: without one, an `OpenAI`-format request's output was bounded only
 /// by the model while the check assumed 1024 tokens
 #[cfg(feature = "billing")]
-fn bound_managed_output(request: &mut CompletionRequest, context: &RequestContext) {
+pub(crate) fn bound_managed_output(request: &mut CompletionRequest, context: &RequestContext) {
     let managed = context
         .billing_identity
         .as_ref()
@@ -1953,6 +2000,7 @@ impl LlmState {
         context: &RequestContext,
         stages: &[Vec<(String, String)>],
         request: &CompletionRequest,
+        extra_upstream_usd: f64,
     ) -> Result<Option<(f64, Served)>, LlmError> {
         let Some(identity) = context.billing_identity.as_ref() else {
             return Ok(None);
@@ -2018,7 +2066,17 @@ impl LlmState {
             })
             .sum();
 
-        Ok(Some((first_attempt + later_attempts, Served::new(basis.0, basis.1))))
+        // Provider-side tool uses the request may make are priced upstream
+        // cost, so they carry the margin too
+        let extra = extra_upstream_usd
+            * self
+                .inner
+                .margins
+                .resolve(Some(&identity.app_id), identity.plan.as_deref(), basis.0);
+        Ok(Some((
+            first_attempt + later_attempts + extra,
+            Served::new(basis.0, basis.1),
+        )))
     }
 
     /// Hold a card-verified free account to its product's free model
@@ -2031,7 +2089,11 @@ impl LlmState {
     /// product without a free model, or an Aether outage (the spend check
     /// follows its fail mode)
     #[cfg(feature = "billing")]
-    async fn hold_free_allowance_to_free_model(&self, request: &mut CompletionRequest, context: &RequestContext) {
+    pub(crate) async fn hold_free_allowance_to_free_model(
+        &self,
+        request: &mut CompletionRequest,
+        context: &RequestContext,
+    ) {
         let Some((provider, model)) = self
             .inner
             .product_policies
@@ -2081,13 +2143,14 @@ impl LlmState {
     /// when it is not managed). A hold is placed only when the spendable
     /// balance covers it, atomically in Aether, so parallel requests can no
     /// longer each pass the same balance check and together overdraw it
-    async fn admit_managed(
+    pub(crate) async fn admit_managed(
         &self,
         context: &mut RequestContext,
         stages: &[Vec<(String, String)>],
         request: &CompletionRequest,
+        extra_upstream_usd: f64,
     ) -> Result<Held, LlmError> {
-        let Some((cost, basis)) = self.estimate_request_cost(context, stages, request)? else {
+        let Some((cost, basis)) = self.estimate_request_cost(context, stages, request, extra_upstream_usd)? else {
             return Ok(None);
         };
         let on_free_model = self.served_only_by_free_model(context, stages);
@@ -2150,7 +2213,13 @@ impl LlmState {
 
     /// Settle a served non-streamed request's reservation at everything it
     /// billed, reporting the wallet charge to the caller by its charge id
-    async fn settle_served(&self, context: &RequestContext, held: Held, provider_name: &str, model_id: &str) {
+    pub(crate) async fn settle_served(
+        &self,
+        context: &RequestContext,
+        held: Held,
+        provider_name: &str,
+        model_id: &str,
+    ) {
         let Some((reservation, tab)) = held else {
             return;
         };
@@ -2168,7 +2237,7 @@ impl LlmState {
 /// (and named on the request's charge ledger), otherwise its reservation is
 /// freed uncharged
 #[cfg(feature = "billing")]
-fn settle_unserved(context: &RequestContext, held: Held) {
+pub(crate) fn settle_unserved(context: &RequestContext, held: Held) {
     let Some((reservation, tab)) = held else {
         return;
     };
@@ -2186,12 +2255,12 @@ fn settle_unserved(context: &RequestContext, held: Held) {
 }
 
 #[cfg(not(feature = "billing"))]
-const fn settle_unserved(_context: &RequestContext, _held: Held) {}
+pub(crate) const fn settle_unserved(_context: &RequestContext, _held: Held) {}
 
 #[cfg(not(feature = "billing"))]
 impl LlmState {
     #[allow(clippy::unused_async)]
-    async fn settle_served(&self, _: &RequestContext, _: Held, _: &str, _: &str) {}
+    pub(crate) async fn settle_served(&self, _: &RequestContext, _: Held, _: &str, _: &str) {}
 }
 
 /// Dispatch a usage event to the billing recorder
@@ -2202,16 +2271,17 @@ fn dispatch_usage_event(
     context: &RequestContext,
     provider_name: &str,
     model_id: &str,
-    input_tokens: u32,
-    output_tokens: u32,
+    usage: &Usage,
     model_registry: &ModelRegistry,
     margins: &MarginPolicy,
+    web_search_usd: Option<f64>,
 ) {
     let Some(ref identity) = context.billing_identity else {
         return;
     };
 
     let is_byok = identity.mode == synapse_core::BillingMode::Byok;
+    let (input_tokens, output_tokens) = (usage.prompt_total(), usage.completion_tokens);
 
     // For BYOK, zero out tokens and cost; only the request count is metered
     // (the recorder always records delta=1 for the requests meter)
@@ -2222,7 +2292,7 @@ fn dispatch_usage_event(
     } else {
         let plan = identity.plan.as_deref();
         model_registry.find(provider_name, model_id).map_or(0.0, |profile| {
-            let base = profile.estimate_cost(input_tokens as usize, output_tokens as usize);
+            let base = upstream_cost(profile, usage, web_search_usd);
             let margin = margins.resolve(Some(&identity.app_id), plan, provider_name);
             base * margin
         })
@@ -2354,6 +2424,10 @@ mod tests {
             prompt_tokens: 1000,
             completion_tokens: 500,
             total_tokens: 1500,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_1h_tokens: 0,
+            web_search_requests: 0,
             cost: None,
         };
 
@@ -2378,6 +2452,10 @@ mod tests {
             prompt_tokens: 1000,
             completion_tokens: 500,
             total_tokens: 1500,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_1h_tokens: 0,
+            web_search_requests: 0,
             cost: None,
         };
 

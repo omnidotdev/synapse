@@ -23,7 +23,7 @@ pub mod strategy;
 pub use analysis::{AnalysisInput, QueryProfile, RequiredCapabilities, analyze_query, analyze_query_structured};
 pub use error::RoutingError;
 pub use feedback::{FeedbackTracker, ModelFeedback, RequestFeedback};
-pub use registry::{ModelProfile, ModelRegistry};
+pub use registry::{CacheTokens, ModelProfile, ModelRegistry};
 pub use strategy::failover::FailoverState;
 pub use strategy::{Strategy, StrategyRegistry};
 

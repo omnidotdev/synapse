@@ -176,6 +176,10 @@ impl From<GoogleResponse> for CompletionResponse {
             prompt_tokens: u.prompt_token_count,
             completion_tokens: u.candidates_token_count,
             total_tokens: u.total_token_count,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_1h_tokens: 0,
+            web_search_requests: 0,
             cost: None,
         });
 
@@ -308,6 +312,10 @@ pub fn google_chunk_to_events(chunk: &GoogleResponse) -> Vec<StreamEvent> {
             prompt_tokens: usage.prompt_token_count,
             completion_tokens: usage.candidates_token_count,
             total_tokens: usage.total_token_count,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_1h_tokens: 0,
+            web_search_requests: 0,
             cost: None,
         }));
     }

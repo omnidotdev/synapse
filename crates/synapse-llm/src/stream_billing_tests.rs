@@ -71,7 +71,7 @@ async fn state_at(provider_type: LlmProviderType, provider_uri: &str, aether: &M
     state
 }
 
-async fn mount_balance(aether: &MockServer) {
+pub async fn mount_balance(aether: &MockServer) {
     Mock::given(method("POST"))
         .and(path("/credits/facet/user/usr_1/holds"))
         .respond_with(
@@ -82,7 +82,7 @@ async fn mount_balance(aether: &MockServer) {
 }
 
 /// Expect exactly one wallet debit of `amount_usd`
-async fn expect_one_debit(aether: &MockServer, amount_usd: f64) {
+pub async fn expect_one_debit(aether: &MockServer, amount_usd: f64) {
     Mock::given(method("POST"))
         .and(path("/credits/facet/user/usr_1/holds/settle"))
         .and(BodyApprox("amount", amount_usd))
@@ -119,7 +119,7 @@ async fn mount_openai_stream(provider: &MockServer, body: String) {
 }
 
 /// Requests Aether received on `url_path`
-async fn received(aether: &MockServer, url_path: &str) -> Vec<Request> {
+pub async fn received(aether: &MockServer, url_path: &str) -> Vec<Request> {
     aether
         .received_requests()
         .await
@@ -130,7 +130,7 @@ async fn received(aether: &MockServer, url_path: &str) -> Vec<Request> {
 }
 
 /// Wait until Aether has received `count` requests on `url_path`
-async fn wait_for(aether: &MockServer, url_path: &str, count: usize) {
+pub async fn wait_for(aether: &MockServer, url_path: &str, count: usize) {
     for _ in 0..100 {
         if received(aether, url_path).await.len() >= count {
             return;

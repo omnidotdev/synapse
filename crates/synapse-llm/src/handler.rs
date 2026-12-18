@@ -2,16 +2,19 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing};
 use futures_util::{Stream, StreamExt};
+use serde::Deserialize;
 use synapse_core::RequestContext;
 
 use crate::charge::{CHARGE_ID_HEADER, ChargeLedger};
 use crate::convert;
 use crate::error::LlmError;
+use crate::passthrough::{PassthroughBody, PassthroughOutcome, PassthroughResponse, RequestFeatures};
 use crate::protocol::anthropic::{AnthropicRequest, AnthropicResponse};
 use crate::protocol::openai::{
     OpenAiModel, OpenAiModelList, OpenAiRequest, OpenAiResponse, SynapseCreditsPerMtok, SynapseModelInfo,
@@ -229,19 +232,88 @@ fn error_to_openai_response(error: LlmError) -> Response {
 // -- Anthropic-compatible handler --
 
 /// Handle `POST /v1/messages`
+///
+/// A request that resolves to an Anthropic upstream is forwarded verbatim and
+/// its response relayed unchanged (see [`crate::passthrough`]); any other
+/// upstream is served through the internal request type
 async fn anthropic_messages(
     State(state): State<LlmState>,
     axum::Extension(context): axum::Extension<RequestContext>,
-    Json(wire_request): Json<AnthropicRequest>,
+    body: Bytes,
 ) -> Response {
-    let is_stream = wire_request.stream.unwrap_or(false);
+    // A body that repeats a field (at any depth) is read differently by
+    // parsers that keep the first value and parsers that keep the last, so the
+    // gateway's reading (guardrails, limits, billing) could differ from the
+    // upstream's
+    let value = match parse_strict(&body) {
+        Ok(value) => value,
+        Err(reason) => return error_to_anthropic_response(LlmError::InvalidRequest(reason)),
+    };
+    // A limit that is not a whole number is not one the gateway can clamp
+    if value
+        .get("max_tokens")
+        .is_some_and(|tokens| !tokens.is_null() && !tokens.is_u64())
+    {
+        return error_to_anthropic_response(LlmError::InvalidRequest(
+            "max_tokens must be a positive whole number".to_owned(),
+        ));
+    }
+    let is_stream = value
+        .get("stream")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let max_tokens = value
+        .get("max_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|tokens| u32::try_from(tokens).ok());
+    let Some(model) = value
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+    else {
+        return error_to_anthropic_response(LlmError::InvalidRequest("model is required".to_owned()));
+    };
+    let features = RequestFeatures::of(&value);
 
-    if wire_request.messages.is_empty() {
-        return error_to_anthropic_response(LlmError::InvalidRequest("messages array cannot be empty".to_owned()));
+    // The typed request is the gateway's reading of the body, for routing,
+    // the spend estimate, and translation. `system` may be an array of
+    // blocks: it is read as its text here, while the forwarded body keeps it
+    let mut value = value;
+    flatten_system(&mut value);
+    let (mut internal_request, unreadable) = match AnthropicRequest::deserialize(&value) {
+        Ok(wire_request) => {
+            if wire_request.messages.is_empty() {
+                return error_to_anthropic_response(LlmError::InvalidRequest(
+                    "messages array cannot be empty".to_owned(),
+                ));
+            }
+            (CompletionRequest::from(wire_request), None)
+        }
+        // A body only a native Anthropic upstream understands is still
+        // forwarded; its text (inline file data left out) stands in for its
+        // content in the spend estimate
+        Err(e) => (
+            opaque_request(&model, is_stream, max_tokens, value),
+            Some(e.to_string()),
+        ),
+    };
+
+    let (mut context, charges) = with_charge_ledger(context);
+
+    match state
+        .anthropic_passthrough(&body, &internal_request, &features, &context)
+        .await
+    {
+        Ok(PassthroughOutcome::Served(passthrough)) => {
+            return with_charge_header(passthrough_response(passthrough), &charges);
+        }
+        Ok(PassthroughOutcome::Translate(resolved)) => resolved.apply(&mut internal_request, &mut context),
+        Err(e) => return with_charge_header(error_to_anthropic_response(e), &charges),
     }
 
-    let internal_request: CompletionRequest = wire_request.into();
-    let (context, charges) = with_charge_ledger(context);
+    if let Some(reason) = unreadable {
+        return error_to_anthropic_response(LlmError::InvalidRequest(format!("invalid request body: {reason}")));
+    }
 
     let response = if is_stream {
         match state.complete_stream(internal_request, context).await {
@@ -261,6 +333,189 @@ async fn anthropic_messages(
         }
     };
     with_charge_header(response, &charges)
+}
+
+/// Deepest JSON nesting accepted in a request body
+const MAX_BODY_DEPTH: usize = 100;
+
+/// Parse a JSON body, refusing one that repeats an object field at any depth
+fn parse_strict(body: &[u8]) -> Result<serde_json::Value, String> {
+    use serde::de::DeserializeSeed;
+
+    let repeated = std::cell::RefCell::new(None);
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let seed = StrictValue {
+        depth: 0,
+        repeated: &repeated,
+    };
+    let value = seed
+        .deserialize(&mut deserializer)
+        .and_then(|value| deserializer.end().map(|()| value))
+        .map_err(|_| "request body is not valid JSON".to_owned())?;
+    repeated.into_inner().map_or(Ok(value), |field| {
+        Err(format!("request body repeats the `{field}` field"))
+    })
+}
+
+/// Builds a JSON value, noting the first object field it sees repeated
+struct StrictValue<'a> {
+    depth: usize,
+    repeated: &'a std::cell::RefCell<Option<String>>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictValue<'_> {
+    type Value = serde_json::Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictValue<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(serde_json::Number::from_f64(value).map_or(serde_json::Value::Null, serde_json::Value::Number))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        if self.depth >= MAX_BODY_DEPTH {
+            return Err(serde::de::Error::custom("nested too deeply"));
+        }
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(StrictValue {
+            depth: self.depth + 1,
+            repeated: self.repeated,
+        })? {
+            items.push(item);
+        }
+        Ok(serde_json::Value::Array(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        if self.depth >= MAX_BODY_DEPTH {
+            return Err(serde::de::Error::custom("nested too deeply"));
+        }
+        let mut fields = serde_json::Map::new();
+        while let Some(key) = access.next_key::<String>()? {
+            let value = access.next_value_seed(StrictValue {
+                depth: self.depth + 1,
+                repeated: self.repeated,
+            })?;
+            if fields.contains_key(&key) {
+                self.repeated.borrow_mut().get_or_insert(key);
+            } else {
+                fields.insert(key, value);
+            }
+        }
+        Ok(serde_json::Value::Object(fields))
+    }
+}
+
+/// Read an array `system` as its text blocks joined, the form the typed
+/// request carries
+fn flatten_system(value: &mut serde_json::Value) {
+    let Some(system) = value.get_mut("system") else {
+        return;
+    };
+    let Some(blocks) = system.as_array() else {
+        return;
+    };
+    let text = blocks
+        .iter()
+        .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    *system = serde_json::Value::String(text);
+}
+
+/// A request standing in for a body the typed request cannot read: its model,
+/// stream flag, output limit, and text (inline base64 data left out, since it
+/// is not text and would swamp the estimate) as one message
+fn opaque_request(
+    model: &str,
+    stream: bool,
+    max_tokens: Option<u32>,
+    mut body: serde_json::Value,
+) -> CompletionRequest {
+    strip_inline_data(&mut body);
+    CompletionRequest {
+        model: model.to_owned(),
+        messages: vec![crate::types::Message {
+            role: crate::types::Role::User,
+            content: crate::types::Content::Text(body.to_string()),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            is_error: false,
+        }],
+        params: crate::types::CompletionParams {
+            max_tokens,
+            ..crate::types::CompletionParams::default()
+        },
+        tools: None,
+        tool_choice: None,
+        stream,
+    }
+}
+
+/// Empty the base64 `data` of every inline source (image, document)
+fn strip_inline_data(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("type").and_then(serde_json::Value::as_str) == Some("base64")
+                && let Some(data) = map.get_mut("data")
+            {
+                *data = serde_json::Value::Null;
+            }
+            for child in map.values_mut() {
+                strip_inline_data(child);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_inline_data),
+        _ => {}
+    }
+}
+
+/// Build the response for a relayed Anthropic response
+fn passthrough_response(passthrough: PassthroughResponse) -> Response {
+    let cost = passthrough.cost;
+    let body = match passthrough.body {
+        PassthroughBody::Bytes(bytes) => Body::from(bytes),
+        PassthroughBody::Stream(stream) => Body::from_stream(stream),
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = passthrough.status;
+    *response.headers_mut() = passthrough.headers;
+    with_cost_headers(response, cost)
 }
 
 /// Name of the SSE event carrying an Anthropic-format stream's charge ids
@@ -412,4 +667,50 @@ fn uuid_simple() -> String {
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
 
     format!("{now:x}{count:04x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_file_data_is_left_out_of_the_spend_estimate() {
+        let image = "A".repeat(2 << 20);
+        let body = serde_json::json!({
+            "model": "m",
+            "tools": [{ "type": "web_search_20250305", "name": "web_search" }],
+            "messages": [{ "role": "user", "content": [
+                { "type": "text", "text": "what is this" },
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": image } }
+            ] }]
+        });
+        let request = opaque_request("m", false, Some(10), body);
+        let tokens = crate::estimate::estimated_input_tokens(&request.messages);
+        assert!(tokens < 200, "{tokens}");
+    }
+
+    #[test]
+    fn a_repeated_field_is_found_at_any_depth() {
+        let repeated = |body: &str| parse_strict(body.as_bytes()).unwrap_err();
+        assert_eq!(
+            repeated(r#"{"a":1,"model":"x","a":{"b":1}}"#),
+            "request body repeats the `a` field"
+        );
+        assert_eq!(
+            repeated(r#"{"messages":[{"role":"user","cache_control":{"type":"a","type":"b"}}]}"#),
+            "request body repeats the `type` field"
+        );
+        // The same name in different objects is not a repeat
+        assert!(parse_strict(br#"{"a":{"a":1},"b":[{"b":2},{"b":3}]}"#).is_ok());
+        assert_eq!(parse_strict(b"not json").unwrap_err(), "request body is not valid JSON");
+        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        assert!(parse_strict(deep.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn the_strict_parse_reads_the_same_value_as_serde_json() {
+        let body = br#"{"n":5e4,"i":-3,"u":18446744073709551615,"s":"\u00e9","z":null,"b":true,"l":[1,{"k":[]}]}"#;
+        let strict = parse_strict(body).unwrap();
+        assert_eq!(strict, serde_json::from_slice::<serde_json::Value>(body).unwrap());
+    }
 }

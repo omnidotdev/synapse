@@ -18,7 +18,7 @@ mini-moka.workspace = true
 reqwest.workspace = true
 secrecy.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 synapse-auth.workspace = true
 synapse-billing.workspace = true
 synapse-cache.workspace = true

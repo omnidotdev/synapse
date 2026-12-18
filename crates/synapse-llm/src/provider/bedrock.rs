@@ -133,6 +133,10 @@ impl Provider for BedrockProvider {
             prompt_tokens: u.input_tokens() as u32,
             completion_tokens: u.output_tokens() as u32,
             total_tokens: u.total_tokens() as u32,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_1h_tokens: 0,
+            web_search_requests: 0,
             cost: None,
         });
 
@@ -265,6 +269,10 @@ impl Provider for BedrockProvider {
                                 prompt_tokens: u.input_tokens() as u32,
                                 completion_tokens: u.output_tokens() as u32,
                                 total_tokens: u.total_tokens() as u32,
+                                cache_write_tokens: 0,
+                                cache_read_tokens: 0,
+                                cache_write_1h_tokens: 0,
+                                web_search_requests: 0,
                                 cost: None,
                             }))
                         }),

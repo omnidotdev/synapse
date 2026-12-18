@@ -262,6 +262,14 @@ components:
 
     AnthropicRequest:
       type: object
+      description: >-
+        Anthropic Messages request. When the model resolves to an Anthropic
+        upstream the body is forwarded as sent (only `model` is rewritten to
+        the resolved upstream model id), so every field Anthropic accepts is
+        honored, including those not listed here (`cache_control`, `fallbacks`,
+        `metadata`, tool fields such as `strict` and `eager_input_streaming`).
+        For any other upstream the fields listed here are translated
+      additionalProperties: true
       required: [model, max_tokens, messages]
       properties:
         model:
@@ -269,7 +277,18 @@ components:
         max_tokens:
           type: integer
         system:
-          type: string
+          description: A string, or an array of text blocks (with `cache_control`)
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+        thinking:
+          type: object
+          description: Extended thinking configuration
+        output_config:
+          type: object
+          description: Output configuration (for example `effort`)
         messages:
           type: array
           items:
@@ -714,6 +733,28 @@ paths:
     post:
       operationId: createMessage
       summary: Create a message (Anthropic-compatible)
+      description: >-
+        A request that resolves to an Anthropic upstream is a native
+        passthrough: the body is forwarded unchanged (only `model` may be
+        rewritten to the resolved upstream model id) together with the
+        `anthropic-version` and `anthropic-beta` request headers, and the
+        upstream response (JSON or SSE bytes) is returned unchanged, so prompt
+        caching, extended thinking, fallbacks, and beta features work. No other
+        client header reaches the upstream. Upstream errors are returned with
+        their status and body, and a passthrough request is not retried or
+        failed over to another provider. Auth, rate limits, guardrails,
+        routing, and billing apply as for every request, and usage is metered
+        from the upstream response including `cache_creation_input_tokens`
+        (billed at 1.25x the input rate, 2x for the one hour cache) and
+        `cache_read_input_tokens` (billed at 0.1x), and web search requests per use.
+        Managed keys refuse unbillable features (code execution, MCP servers,
+        premium service tiers or regions, unpriced web search, and betas that
+        change the price such as `context-1m`) with a 400. On a managed key, upstream authentication,
+        permission, and billing failures are returned as a generic 502 or 503.
+        A 429, 529, or 5xx is retried once before it is returned. A body that
+        repeats a field at any depth, or whose `max_tokens` is not a whole
+        number, is refused. A request that resolves to any other provider is translated
+        to that provider's API
       tags: [LLM]
       security:
         - apiKey: []

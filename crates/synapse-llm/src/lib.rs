@@ -23,6 +23,9 @@ pub mod health;
 #[cfg(test)]
 mod key_tests;
 mod meter;
+mod passthrough;
+#[cfg(all(test, feature = "billing", feature = "http"))]
+mod passthrough_tests;
 #[cfg(all(test, feature = "billing", feature = "http"))]
 mod paying_customer_tests;
 pub mod policy;
@@ -47,6 +50,7 @@ pub mod types;
 pub use error::LlmError;
 #[cfg(feature = "http")]
 pub use handler::llm_router;
+pub use passthrough::{PassthroughBody, PassthroughOutcome, PassthroughResponse, PreResolved, RequestFeatures};
 pub use provider::{Provider, ProviderCapabilities};
 pub use routing::{ModelRouter, ResolvedModel};
 pub use state::LlmState;

@@ -329,6 +329,10 @@ pub fn openai_chunk_to_events(chunk: &OpenAiStreamChunk) -> Vec<StreamEvent> {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
             total_tokens: usage.total_tokens,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_1h_tokens: 0,
+            web_search_requests: 0,
             cost: None,
         }));
     }
@@ -460,6 +464,10 @@ impl From<OpenAiResponse> for CompletionResponse {
                 prompt_tokens: u.prompt_tokens,
                 completion_tokens: u.completion_tokens,
                 total_tokens: u.total_tokens,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_1h_tokens: 0,
+                web_search_requests: 0,
                 cost: None,
             }),
         }

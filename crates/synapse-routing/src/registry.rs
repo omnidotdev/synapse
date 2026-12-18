@@ -7,6 +7,15 @@ use synapse_config::{LongContextPricing, ModelProfileConfig};
 
 use crate::analysis::RequiredCapabilities;
 
+/// Cache write price as a multiple of the input price (5 minute cache)
+pub const CACHE_WRITE_RATIO: f64 = 1.25;
+
+/// One hour cache write price as a multiple of the input price
+pub const CACHE_WRITE_1H_RATIO: f64 = 2.0;
+
+/// Cache read price as a multiple of the input price
+pub const CACHE_READ_RATIO: f64 = 0.1;
+
 /// Runtime model profile with observed metrics
 #[derive(Debug, Clone)]
 pub struct ModelProfile {
@@ -47,16 +56,45 @@ impl ModelProfile {
     /// A prompt above the long-context threshold prices every token of the
     /// request at the long-context rate, as the provider bills it
     pub fn estimate_cost(&self, input_tokens: usize, output_tokens: usize) -> f64 {
+        self.estimate_cost_with_cache(input_tokens, output_tokens, CacheTokens::default())
+    }
+
+    /// Estimate the cost of a request that also wrote and read the provider's
+    /// prompt cache
+    ///
+    /// `input_tokens` are the uncached input tokens. Cache writes are billed
+    /// at [`CACHE_WRITE_RATIO`] (or [`CACHE_WRITE_1H_RATIO`] for the one hour
+    /// cache) and cache reads at [`CACHE_READ_RATIO`] of the input rate
+    /// (Anthropic's standard prompt caching ratios). The long-context
+    /// threshold applies to the whole prompt, cached tokens included
+    pub fn estimate_cost_with_cache(&self, input_tokens: usize, output_tokens: usize, cache: CacheTokens) -> f64 {
+        let prompt_tokens = input_tokens.saturating_add(cache.write).saturating_add(cache.read);
         let (input_rate, output_rate) = match &self.long_context_pricing {
-            Some(tier) if input_tokens > tier.above_input_tokens as usize => {
+            Some(tier) if prompt_tokens > tier.above_input_tokens as usize => {
                 (tier.input_per_mtok, tier.output_per_mtok)
             }
             _ => (self.input_per_mtok, self.output_per_mtok),
         };
-        let input_cost = (input_tokens as f64 / 1_000_000.0) * input_rate;
-        let output_cost = (output_tokens as f64 / 1_000_000.0) * output_rate;
-        input_cost + output_cost
+        let write_1h = cache.write_1h.min(cache.write);
+        let short_lived = cache.write - write_1h;
+        let per_mtok = |tokens: usize, rate: f64| (tokens as f64 / 1_000_000.0) * rate;
+        per_mtok(input_tokens, input_rate)
+            + per_mtok(short_lived, input_rate * CACHE_WRITE_RATIO)
+            + per_mtok(write_1h, input_rate * CACHE_WRITE_1H_RATIO)
+            + per_mtok(cache.read, input_rate * CACHE_READ_RATIO)
+            + per_mtok(output_tokens, output_rate)
     }
+}
+
+/// Prompt cache tokens of a request
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CacheTokens {
+    /// Tokens written to the cache, of either lifetime
+    pub write: usize,
+    /// The part of `write` written to the one hour cache
+    pub write_1h: usize,
+    /// Tokens read from the cache
+    pub read: usize,
 }
 
 /// Registry of all available model profiles
@@ -245,6 +283,41 @@ mod tests {
         assert!((profile.estimate_cost(100_000, 1_000_000) - 0.51).abs() < 1e-9);
         // Above it: every token at the long rate (0.2M * 0.50 + 1M * 2.50)
         assert!((profile.estimate_cost(200_000, 1_000_000) - 2.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cache_tokens_are_priced_at_their_ratios_of_the_input_rate() {
+        let registry = ModelRegistry::from_config(&test_profiles());
+        let profile = registry.find("openai", "gpt-4o-mini").unwrap();
+        let input = profile.input_per_mtok;
+        let output = profile.output_per_mtok;
+
+        // 1M uncached, 1M written, 1M read, 1M output
+        let cache = CacheTokens {
+            write: 1_000_000,
+            write_1h: 0,
+            read: 1_000_000,
+        };
+        let cost = profile.estimate_cost_with_cache(1_000_000, 1_000_000, cache);
+        let expected = input.mul_add(1.0 + 1.25 + 0.1, output);
+        assert!((cost - expected).abs() < 1e-9);
+
+        // The one hour part of the writes is billed at twice the input rate
+        let hourly = CacheTokens {
+            write: 1_000_000,
+            write_1h: 400_000,
+            read: 0,
+        };
+        let cost = profile.estimate_cost_with_cache(0, 0, hourly);
+        let hourly_rate = 0.6_f64.mul_add(1.25, 0.4 * 2.0);
+        let expected = hourly_rate * input;
+        assert!((cost - expected).abs() < 1e-9);
+
+        // No cache tokens prices exactly like the plain estimate
+        assert!(
+            (profile.estimate_cost_with_cache(10, 20, CacheTokens::default()) - profile.estimate_cost(10, 20)).abs()
+                < 1e-12
+        );
     }
 
     #[test]

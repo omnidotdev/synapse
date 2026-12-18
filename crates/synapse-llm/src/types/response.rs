@@ -23,12 +23,49 @@ pub struct Usage {
     pub prompt_tokens: u32,
     /// Tokens generated in the completion
     pub completion_tokens: u32,
-    /// Total tokens (prompt + completion)
+    /// Total tokens (prompt + completion + cache tokens)
     pub total_tokens: u32,
+    /// Prompt tokens written to the provider's prompt cache, billed on top
+    /// of `prompt_tokens` (Anthropic `cache_creation_input_tokens`)
+    #[serde(default)]
+    pub cache_write_tokens: u32,
+    /// Prompt tokens read from the provider's prompt cache, billed on top of
+    /// `prompt_tokens` (Anthropic `cache_read_input_tokens`)
+    #[serde(default)]
+    pub cache_read_tokens: u32,
+    /// The part of `cache_write_tokens` written to the one hour cache, billed
+    /// at twice the input rate instead of 1.25x (Anthropic
+    /// `cache_creation.ephemeral_1h_input_tokens`)
+    #[serde(default)]
+    pub cache_write_1h_tokens: u32,
+    /// Web search requests the provider ran for the request (Anthropic
+    /// `server_tool_use.web_search_requests`), billed per use
+    #[serde(default)]
+    pub web_search_requests: u32,
     /// What the request cost, set by the gateway once it is billed. Never
     /// stored in the response cache: a cache hit is costed afresh
     #[serde(skip)]
     pub cost: Option<RequestCost>,
+}
+
+impl Usage {
+    /// The prompt cache tokens, for pricing
+    #[must_use]
+    pub const fn cache(&self) -> synapse_routing::CacheTokens {
+        synapse_routing::CacheTokens {
+            write: self.cache_write_tokens as usize,
+            write_1h: self.cache_write_1h_tokens as usize,
+            read: self.cache_read_tokens as usize,
+        }
+    }
+
+    /// Every prompt token the request processed, cached or not
+    #[must_use]
+    pub const fn prompt_total(&self) -> u32 {
+        self.prompt_tokens
+            .saturating_add(self.cache_write_tokens)
+            .saturating_add(self.cache_read_tokens)
+    }
 }
 
 /// What a request cost the caller, reported back on its usage
