@@ -30,7 +30,7 @@ use synapse_core::RequestContext;
 use crate::error::LlmError;
 use crate::passthrough::{PassthroughBody, PassthroughResponse, is_event_stream};
 use crate::protocol::anthropic::AnthropicResponse;
-use crate::protocol::openai::{OpenAiRequest, OpenAiResponse};
+use crate::protocol::openai::{OpenAiContent, OpenAiContentPart, OpenAiMessage, OpenAiRequest, OpenAiResponse};
 use crate::types::response::build_tool_call;
 use crate::types::{Choice, ChoiceMessage, CompletionResponse, FinishReason, StreamEvent};
 
@@ -126,11 +126,13 @@ pub trait SampleSink: Send + Sync {
     /// synchronous (a whitelist and cache lookup)
     fn wants(&self, token: &UserToken, product: &str) -> bool;
 
-    /// Largest serialized sample kept, in bytes; a larger prompt is never
-    /// held for capture
+    /// Largest serialized sample kept, in bytes: a prompt is never copied
+    /// past it, and an exchange whose prompt and output together exceed it
+    /// is never offered
     fn max_sample_bytes(&self) -> usize;
 
-    /// Hand off a successful exchange, never blocking
+    /// Hand off a successful exchange, never blocking. Its prompt and output
+    /// together fit [`Self::max_sample_bytes`]
     fn offer(&self, exchange: Exchange);
 }
 
@@ -141,6 +143,8 @@ pub(crate) struct PendingCapture {
     product: String,
     endpoint: CaptureEndpoint,
     prompt: Value,
+    /// Serialized size of `prompt`
+    prompt_bytes: usize,
 }
 
 impl PendingCapture {
@@ -149,15 +153,16 @@ impl PendingCapture {
     /// the sink captures for
     ///
     /// `body_len` is the size of the body as received (streamed or not).
-    /// `prompt` is built only for a body of at most
-    /// [`MAX_CAPTURED_BODY_BYTES`] and kept only when it fits the sink's
-    /// sample size limit, so an oversized prompt is never queued or held
+    /// `prompt` is called only for a body of at most
+    /// [`MAX_CAPTURED_BODY_BYTES`], with the sink's sample size limit as its
+    /// budget: it copies within that budget and answers `None` once past it,
+    /// so no copy larger than about one sample is ever made, queued, or held
     pub(crate) fn begin(
         sink: Option<&Arc<dyn SampleSink>>,
         context: &RequestContext,
         endpoint: CaptureEndpoint,
         body_len: usize,
-        prompt: impl FnOnce() -> Value,
+        prompt: impl FnOnce(usize) -> Option<Value>,
     ) -> Option<Self> {
         let sink = sink?;
         let token = context.parts.extensions.get::<UserToken>()?;
@@ -169,10 +174,9 @@ impl PendingCapture {
         if body_len > MAX_CAPTURED_BODY_BYTES || !sink.wants(token, product) {
             return None;
         }
-        let prompt = prompt();
-        if !fits(&prompt, sink.max_sample_bytes()) {
-            return None;
-        }
+        let max_bytes = sink.max_sample_bytes();
+        let prompt = prompt(max_bytes)?;
+        let prompt_bytes = serialized_len(&prompt, max_bytes)?;
 
         Some(Self {
             sink: Arc::clone(sink),
@@ -180,6 +184,7 @@ impl PendingCapture {
             product: product.to_owned(),
             endpoint,
             prompt,
+            prompt_bytes,
         })
     }
 
@@ -189,8 +194,14 @@ impl PendingCapture {
         self.offer(model, output);
     }
 
-    /// Offer the exchange with its output already in wire form
+    /// Offer the exchange with its output already in wire form, unless the
+    /// prompt and output together exceed the sink's sample size limit (the
+    /// sample could never be kept, so it is never queued)
     fn offer(self, model: String, output: Value) {
+        let room = self.sink.max_sample_bytes().saturating_sub(self.prompt_bytes);
+        if serialized_len(&output, room).is_none() {
+            return;
+        }
         self.sink.offer(Exchange {
             token: self.token,
             product: self.product,
@@ -202,9 +213,9 @@ impl PendingCapture {
     }
 }
 
-/// Whether `value` serializes to at most `limit` bytes, counted without
-/// building the serialized form and stopping once past the limit
-fn fits(value: &Value, limit: usize) -> bool {
+/// The serialized size of `value` when it is at most `limit` bytes, counted
+/// without building the serialized form and stopping once past the limit
+fn serialized_len<T: serde::Serialize + ?Sized>(value: &T, limit: usize) -> Option<usize> {
     struct Counter {
         written: usize,
         limit: usize,
@@ -224,30 +235,181 @@ fn fits(value: &Value, limit: usize) -> bool {
         }
     }
 
-    serde_json::to_writer(&mut Counter { written: 0, limit }, value).is_ok()
+    let mut counter = Counter { written: 0, limit };
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some(counter.written)
+}
+
+// -- Budgeted copies --
+
+/// Bytes a prompt copy may still use: each value copied is charged about its
+/// serialized size, and the copy gives up once the budget runs out, so the
+/// largest copy ever made is about one sample
+struct Budget(usize);
+
+impl Budget {
+    /// Spend `bytes`, `None` when they are not left
+    fn charge(&mut self, bytes: usize) -> Option<()> {
+        self.0 = self.0.checked_sub(bytes)?;
+        Some(())
+    }
+}
+
+/// A copy of a string within `budget`
+fn string_within(text: &str, budget: &mut Budget) -> Option<Value> {
+    budget.charge(text.len().saturating_add(2))?;
+    Some(Value::String(text.to_owned()))
+}
+
+/// A copy of a media-free typed value within `budget`, sized exactly before
+/// anything is copied
+fn serialize_within<T: serde::Serialize + ?Sized>(value: &T, budget: &mut Budget) -> Option<Value> {
+    let len = serialized_len(value, budget.0)?;
+    budget.charge(len)?;
+    serde_json::to_value(value).ok()
+}
+
+/// The placeholder kept for a media part, its data never copied
+fn placeholder(kind: &'static str, budget: &mut Budget) -> Option<Value> {
+    budget.charge(32)?;
+    Some(json!({ "type": kind, "omitted": true }))
+}
+
+/// A copy of `value` within `budget`; with `omit_media`, every image, audio,
+/// file, or document part (at any depth) becomes a placeholder
+/// (`{"type":"image","omitted":true}`) without its data or URL being copied
+fn copy_within(value: &Value, budget: &mut Budget, omit_media: bool) -> Option<Value> {
+    match value {
+        Value::Null => {
+            budget.charge(4)?;
+            Some(Value::Null)
+        }
+        Value::Bool(flag) => {
+            budget.charge(5)?;
+            Some(Value::Bool(*flag))
+        }
+        Value::Number(number) => {
+            budget.charge(number.to_string().len())?;
+            Some(Value::Number(number.clone()))
+        }
+        Value::String(text) => string_within(text, budget),
+        Value::Array(items) => {
+            budget.charge(2)?;
+            items
+                .iter()
+                .map(|item| {
+                    budget.charge(1)?;
+                    copy_within(item, budget, omit_media)
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(Value::Array)
+        }
+        Value::Object(map) => {
+            if omit_media && let Some(kind) = map.get("type").and_then(Value::as_str).and_then(media_kind) {
+                return placeholder(kind, budget);
+            }
+            copy_entries(map, budget, |_, value, budget| copy_within(value, budget, omit_media))
+        }
+    }
+}
+
+/// A copy of an object within `budget`, each value copied by `copy`
+fn copy_entries(
+    map: &Map<String, Value>,
+    budget: &mut Budget,
+    mut copy: impl FnMut(&str, &Value, &mut Budget) -> Option<Value>,
+) -> Option<Value> {
+    budget.charge(2)?;
+    let mut copied = Map::new();
+    for (key, value) in map {
+        budget.charge(key.len().saturating_add(4))?;
+        let value = copy(key, value, budget)?;
+        copied.insert(key.clone(), value);
+    }
+    Some(Value::Object(copied))
 }
 
 // -- Prompts --
 
-/// The prompt of an Anthropic Messages request body: its system prompt,
-/// messages, and tools, with inline media omitted and thinking blocks
-/// replayed by the client left out
+/// The prompt of an Anthropic Messages request body, copied within
+/// `max_bytes` (`None` once past it)
+///
+/// Keeps its system prompt, messages, and tools, with inline media omitted
+/// and thinking blocks replayed by the client left out
 ///
 /// An array `system` is kept as its text blocks joined, the form a string
 /// `system` has
-pub fn anthropic_prompt(body: &Value) -> Value {
+pub fn anthropic_prompt(body: &Value, max_bytes: usize) -> Option<Value> {
+    let mut budget = Budget(max_bytes);
     let mut prompt = Map::new();
-    if let Some(system) = body.get("system").and_then(system_text) {
-        prompt.insert("system".to_owned(), Value::String(system));
+    if let Some(system) = body.get("system")
+        && let Some(len) = system_text_len(system)
+    {
+        budget.charge(len.saturating_add(12))?;
+        if let Some(text) = system_text(system) {
+            prompt.insert("system".to_owned(), Value::String(text));
+        }
     }
-    let mut messages = body.get("messages").cloned().unwrap_or(Value::Null);
-    omit_thinking(&mut messages);
-    omit_inline_media(&mut messages);
+    let messages = match body.get("messages") {
+        Some(Value::Array(messages)) => {
+            budget.charge(2)?;
+            let copied = messages
+                .iter()
+                .map(|message| {
+                    budget.charge(1)?;
+                    anthropic_message(message, &mut budget)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Value::Array(copied)
+        }
+        Some(other) => copy_within(other, &mut budget, true)?,
+        None => Value::Null,
+    };
     prompt.insert("messages".to_owned(), messages);
     if let Some(tools) = body.get("tools").filter(|tools| !tools.is_null()) {
-        prompt.insert("tools".to_owned(), tools.clone());
+        prompt.insert("tools".to_owned(), copy_within(tools, &mut budget, false)?);
     }
-    Value::Object(prompt)
+    Some(Value::Object(prompt))
+}
+
+/// One Anthropic message within `budget`, media omitted and the thinking
+/// blocks a client replays in its content left out
+fn anthropic_message(message: &Value, budget: &mut Budget) -> Option<Value> {
+    let Value::Object(map) = message else {
+        return copy_within(message, budget, true);
+    };
+    copy_entries(map, budget, |key, value, budget| match (key, value) {
+        ("content", Value::Array(blocks)) => {
+            budget.charge(2)?;
+            blocks
+                .iter()
+                .filter(|block| !is_thinking(block))
+                .map(|block| {
+                    budget.charge(1)?;
+                    copy_within(block, budget, true)
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(Value::Array)
+        }
+        _ => copy_within(value, budget, true),
+    })
+}
+
+/// The length of a `system` prompt's text, as [`system_text`] joins it,
+/// without building it
+fn system_text_len(system: &Value) -> Option<usize> {
+    match system {
+        Value::String(text) => Some(text.len()),
+        Value::Array(blocks) => {
+            let texts: Vec<usize> = blocks
+                .iter()
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .map(str::len)
+                .collect();
+            Some(texts.iter().sum::<usize>() + 2 * texts.len().saturating_sub(1))
+        }
+        _ => None,
+    }
 }
 
 /// The text of a `system` prompt, a string or an array of text blocks
@@ -265,18 +427,6 @@ fn system_text(system: &Value) -> Option<String> {
     }
 }
 
-/// Drop the thinking blocks a client replays in its messages' content
-fn omit_thinking(messages: &mut Value) {
-    let Some(messages) = messages.as_array_mut() else {
-        return;
-    };
-    for message in messages {
-        if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
-            content.retain(|block| !is_thinking(block));
-        }
-    }
-}
-
 /// Whether a content block is extended thinking, which samples leave out
 fn is_thinking(block: &Value) -> bool {
     matches!(
@@ -286,33 +436,60 @@ fn is_thinking(block: &Value) -> bool {
 }
 
 /// The prompt of an `OpenAI`-format request: its messages (system prompt
-/// included) and tools, inline media omitted
-pub fn openai_prompt(request: &OpenAiRequest) -> Value {
+/// included) and tools, inline media omitted, copied within `max_bytes`
+/// (`None` once past it)
+pub fn openai_prompt(request: &OpenAiRequest, max_bytes: usize) -> Option<Value> {
+    let mut budget = Budget(max_bytes);
+    budget.charge(2)?;
+    let messages = request
+        .messages
+        .iter()
+        .map(|message| {
+            budget.charge(1)?;
+            openai_message(message, &mut budget)
+        })
+        .collect::<Option<Vec<_>>>()?;
     let mut prompt = Map::new();
-    let mut messages = serde_json::to_value(&request.messages).unwrap_or(Value::Null);
-    omit_inline_media(&mut messages);
-    prompt.insert("messages".to_owned(), messages);
+    prompt.insert("messages".to_owned(), Value::Array(messages));
     if let Some(ref tools) = request.tools {
-        prompt.insert("tools".to_owned(), serde_json::to_value(tools).unwrap_or(Value::Null));
+        prompt.insert("tools".to_owned(), serialize_within(tools, &mut budget)?);
     }
-    Value::Object(prompt)
+    Some(Value::Object(prompt))
 }
 
-/// Replace every image, audio, file, or document part with a placeholder
-/// (`{"type":"image","omitted":true}`), so no inline base64 data or media
-/// URL is kept
-pub fn omit_inline_media(value: &mut Value) {
-    match value {
-        Value::Array(items) => items.iter_mut().for_each(omit_inline_media),
-        Value::Object(map) => {
-            if let Some(kind) = map.get("type").and_then(Value::as_str).and_then(media_kind) {
-                *value = json!({ "type": kind, "omitted": true });
-                return;
-            }
-            map.values_mut().for_each(omit_inline_media);
-        }
-        _ => {}
+/// One `OpenAI` message within `budget`, in its wire shape with every image
+/// part a placeholder whose URL or data is never copied
+fn openai_message(message: &OpenAiMessage, budget: &mut Budget) -> Option<Value> {
+    let mut copied = Map::new();
+    copied.insert("role".to_owned(), string_within(&message.role, budget)?);
+    if let Some(ref content) = message.content {
+        let content = match content {
+            OpenAiContent::Text(text) => string_within(text, budget)?,
+            OpenAiContent::Parts(parts) => Value::Array(
+                parts
+                    .iter()
+                    .map(|part| {
+                        budget.charge(1)?;
+                        match part {
+                            OpenAiContentPart::Text { .. } => serialize_within(part, budget),
+                            OpenAiContentPart::ImageUrl { .. } => placeholder("image", budget),
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+        };
+        copied.insert("content".to_owned(), content);
     }
+    if let Some(ref name) = message.name {
+        copied.insert("name".to_owned(), string_within(name, budget)?);
+    }
+    if let Some(ref tool_calls) = message.tool_calls {
+        copied.insert("tool_calls".to_owned(), serialize_within(tool_calls, budget)?);
+    }
+    if let Some(ref tool_call_id) = message.tool_call_id {
+        copied.insert("tool_call_id".to_owned(), string_within(tool_call_id, budget)?);
+    }
+    Some(Value::Object(copied))
 }
 
 /// The placeholder type for a media content part, `None` for other parts
@@ -849,6 +1026,7 @@ mod tests {
             product: "facet".to_owned(),
             endpoint,
             prompt: json!({ "messages": [] }),
+            prompt_bytes: 15,
         }
     }
 
@@ -891,9 +1069,9 @@ mod tests {
     ) -> (Option<PendingCapture>, bool) {
         let sink: Arc<dyn SampleSink> = Arc::clone(sink) as Arc<dyn SampleSink>;
         let mut built = false;
-        let pending = PendingCapture::begin(Some(&sink), context, CaptureEndpoint::Messages, body_len, || {
+        let pending = PendingCapture::begin(Some(&sink), context, CaptureEndpoint::Messages, body_len, |_| {
             built = true;
-            prompt
+            Some(prompt)
         });
         (pending, built)
     }
@@ -944,13 +1122,82 @@ mod tests {
     fn prompt_size_is_counted_exactly() {
         let value = json!({ "a": "bcd" });
         let len = serde_json::to_vec(&value).unwrap().len();
-        assert!(fits(&value, len));
-        assert!(!fits(&value, len - 1));
+        assert_eq!(serialized_len(&value, len), Some(len));
+        assert_eq!(serialized_len(&value, len - 1), None);
+    }
+
+    #[test]
+    fn an_exchange_over_the_sample_limit_is_never_offered() {
+        let sink = Arc::new(RecordingSink::default());
+        // The sink keeps 1024 bytes; the prompt takes 15 of them
+        pending(&sink, CaptureEndpoint::Messages).offer("m".to_owned(), json!({ "text": "x".repeat(1100) }));
+        assert!(sink.offered.lock().unwrap().is_empty());
+        pending(&sink, CaptureEndpoint::Messages).offer("m".to_owned(), json!({ "text": "x".repeat(900) }));
+        assert_eq!(sink.offered.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_prompt_is_never_copied_past_its_budget() {
+        let long = "x".repeat(4096);
+        // Text over the budget: no prompt at all
+        let body = json!({ "messages": [{ "role": "user", "content": long }] });
+        assert!(anthropic_prompt(&body, 1024).is_none());
+        let body = json!({ "system": long, "messages": [] });
+        assert!(anthropic_prompt(&body, 1024).is_none());
+        let body = json!({ "messages": [], "tools": [{ "name": long }] });
+        assert!(anthropic_prompt(&body, 1024).is_none());
+        let request: OpenAiRequest =
+            serde_json::from_value(json!({ "model": "m", "messages": [{ "role": "user", "content": long }] })).unwrap();
+        assert!(openai_prompt(&request, 1024).is_none());
+
+        // Media is never charged, so a large image leaves a small prompt
+        let data = "A".repeat(64 << 10);
+        let body = json!({ "messages": [{ "role": "user", "content": [
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": data } },
+            { "type": "text", "text": "what is this" }
+        ] }] });
+        let prompt = anthropic_prompt(&body, 1024).unwrap();
+        assert_eq!(
+            prompt["messages"][0]["content"][0],
+            json!({ "type": "image", "omitted": true })
+        );
+        let request: OpenAiRequest =
+            serde_json::from_value(json!({ "model": "m", "messages": [{ "role": "user", "content": [
+            { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{data}") } },
+            { "type": "text", "text": "what is this" }
+        ] }] }))
+            .unwrap();
+        let prompt = openai_prompt(&request, 1024).unwrap();
+        assert_eq!(
+            prompt["messages"][0]["content"][0],
+            json!({ "type": "image", "omitted": true })
+        );
+        assert_eq!(prompt["messages"][0]["content"][1]["text"], "what is this");
+    }
+
+    #[test]
+    fn a_budgeted_openai_prompt_has_the_wire_shape_of_its_messages() {
+        // Media-free messages copy to exactly their serialized form, so no
+        // message field is dropped
+        let request: OpenAiRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                { "role": "system", "content": "be brief" },
+                { "role": "user", "name": "ada", "content": [{ "type": "text", "text": "hi" }] },
+                { "role": "assistant", "content": null, "tool_calls": [
+                    { "id": "c1", "type": "function", "function": { "name": "f", "arguments": "{}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "c1", "content": "42" }
+            ]
+        }))
+        .unwrap();
+        let prompt = openai_prompt(&request, 1 << 20).unwrap();
+        assert_eq!(prompt["messages"], serde_json::to_value(&request.messages).unwrap());
     }
 
     #[test]
     fn inline_images_are_replaced_with_a_placeholder() {
-        let mut messages = json!([
+        let messages = json!([
             { "role": "user", "content": [
                 { "type": "text", "text": "what is this" },
                 { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } },
@@ -960,7 +1207,7 @@ mod tests {
                 ] }
             ] }
         ]);
-        omit_inline_media(&mut messages);
+        let messages = copy_within(&messages, &mut Budget(1 << 20), true).unwrap();
         let serialized = messages.to_string();
         assert!(!serialized.contains("iVBORw0KGgo"));
         assert!(!serialized.contains("example.test"));
@@ -998,7 +1245,7 @@ mod tests {
             ],
             "tools": [{ "name": "lookup", "input_schema": { "type": "object" }, "strict": true }]
         });
-        let prompt = anthropic_prompt(&body);
+        let prompt = anthropic_prompt(&body, 1 << 20).unwrap();
         assert_eq!(prompt["system"], "be brief\n\nbe kind");
         assert_eq!(prompt["messages"][0]["content"], "hi");
         assert_eq!(
@@ -1030,7 +1277,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        let prompt = openai_prompt(&request);
+        let prompt = openai_prompt(&request, 1 << 20).unwrap();
         assert_eq!(prompt["messages"][0]["content"], "be brief");
         assert_eq!(
             prompt["messages"][1]["content"][1],

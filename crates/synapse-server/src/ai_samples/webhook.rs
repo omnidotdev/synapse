@@ -40,8 +40,23 @@ const SIGNATURE_HEADER: &str = "x-vortex-signature-v2";
 /// seconds (Vortex signs every attempt, retries included, afresh)
 const REPLAY_WINDOW_SECS: u64 = 300;
 
-/// Delay before the second erasure pass
-pub const SECOND_PASS_DELAY: Duration = Duration::from_secs(120);
+/// Shortest delay before the second erasure pass
+pub const MIN_SECOND_PASS_DELAY: Duration = Duration::from_secs(120);
+
+/// Time a capture may take after its consent decision (queue wait, the
+/// userinfo check, and the write), beyond how long the decision is cached
+const CAPTURE_MARGIN: Duration = Duration::from_secs(60);
+
+/// Delay before the second erasure pass when consent decisions are cached
+/// for `decision_ttl_secs`
+///
+/// Another replica may still hold a cached grant for up to the cache's
+/// lifetime after a withdrawal, so a late capture can land until then plus
+/// the time a capture takes. The second pass waits past that, never less
+/// than [`MIN_SECOND_PASS_DELAY`]
+pub fn second_pass_delay(decision_ttl_secs: u64) -> Duration {
+    MIN_SECOND_PASS_DELAY.max(Duration::from_secs(decision_ttl_secs).saturating_add(CAPTURE_MARGIN))
+}
 
 /// How often the sweeper runs due erasure passes
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -348,6 +363,14 @@ mod tests {
                 "sent at {sent}"
             );
         }
+    }
+
+    #[test]
+    fn the_second_pass_waits_out_cached_consent_decisions() {
+        assert_eq!(second_pass_delay(60), MIN_SECOND_PASS_DELAY);
+        assert_eq!(second_pass_delay(0), MIN_SECOND_PASS_DELAY);
+        assert_eq!(second_pass_delay(600), Duration::from_secs(660));
+        assert_eq!(second_pass_delay(u64::MAX), Duration::MAX);
     }
 
     #[test]

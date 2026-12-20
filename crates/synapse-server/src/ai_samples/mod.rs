@@ -27,8 +27,8 @@ use synapse_llm::capture::{SampleSink, USER_TOKEN_HEADER, UserToken};
 
 pub use store::{MemorySampleStore, S3SampleStore, SampleStore, StoreError};
 pub(crate) use webhook::{
-    ERASURE_WEBHOOK_PATH, ErasureState, SECOND_PASS_DELAY, SWEEP_INTERVAL, erasure_webhook_handler,
-    spawn_erasure_sweeper,
+    ERASURE_WEBHOOK_PATH, ErasureState, MIN_SECOND_PASS_DELAY, SWEEP_INTERVAL, erasure_webhook_handler,
+    second_pass_delay, spawn_erasure_sweeper,
 };
 
 /// Longest user token accepted
@@ -57,7 +57,7 @@ impl AiSamples {
                 secret: None,
                 store: None,
                 consent: None,
-                second_pass_delay: SECOND_PASS_DELAY,
+                second_pass_delay: MIN_SECOND_PASS_DELAY,
             },
         };
         let Some(config) = config else {
@@ -119,7 +119,7 @@ impl AiSamples {
                 secret,
                 store,
                 consent,
-                second_pass_delay: SECOND_PASS_DELAY,
+                second_pass_delay: second_pass_delay(config.decision_cache_ttl_seconds),
             },
         }
     }

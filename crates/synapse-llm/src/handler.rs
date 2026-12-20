@@ -91,7 +91,7 @@ async fn openai_chat_completions(
         &context,
         CaptureEndpoint::ChatCompletions,
         body_len,
-        || capture::openai_prompt(&wire_request),
+        |max_bytes| capture::openai_prompt(&wire_request, max_bytes),
     );
     let internal_request: CompletionRequest = wire_request.into();
     let (context, charges) = with_charge_ledger(context);
@@ -338,7 +338,7 @@ async fn anthropic_messages(
         &context,
         CaptureEndpoint::Messages,
         body.len(),
-        || capture::anthropic_prompt(&value),
+        |max_bytes| capture::anthropic_prompt(&value, max_bytes),
     );
     let (mut internal_request, unreadable) = match AnthropicRequest::deserialize(&value) {
         Ok(wire_request) => {
