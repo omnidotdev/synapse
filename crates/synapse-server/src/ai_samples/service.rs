@@ -24,11 +24,19 @@ const MAX_IN_FLIGHT: usize = 2;
 pub struct CaptureService {
     consent: Arc<ConsentResolver>,
     queue: mpsc::Sender<Exchange>,
+    app_ids: Vec<String>,
+    max_sample_bytes: usize,
 }
 
 impl CaptureService {
-    /// Start the capture worker on the current runtime
-    pub fn spawn(consent: Arc<ConsentResolver>, store: Arc<dyn SampleStore>, max_sample_bytes: usize) -> Arc<Self> {
+    /// Start the capture worker on the current runtime, capturing calls made
+    /// with keys of the products in `app_ids` only
+    pub fn spawn(
+        consent: Arc<ConsentResolver>,
+        store: Arc<dyn SampleStore>,
+        app_ids: Vec<String>,
+        max_sample_bytes: usize,
+    ) -> Arc<Self> {
         let (queue, mut receiver) = mpsc::channel::<Exchange>(QUEUE_CAPACITY);
         let worker_consent = Arc::clone(&consent);
         tokio::spawn(async move {
@@ -45,13 +53,22 @@ impl CaptureService {
                 });
             }
         });
-        Arc::new(Self { consent, queue })
+        Arc::new(Self {
+            consent,
+            queue,
+            app_ids,
+            max_sample_bytes,
+        })
     }
 }
 
 impl SampleSink for CaptureService {
-    fn wants(&self, token: &UserToken) -> bool {
-        self.consent.precheck(token.secret())
+    fn wants(&self, token: &UserToken, product: &str) -> bool {
+        self.app_ids.iter().any(|id| id == product) && self.consent.precheck(token.secret())
+    }
+
+    fn max_sample_bytes(&self) -> usize {
+        self.max_sample_bytes
     }
 
     fn offer(&self, exchange: Exchange) {

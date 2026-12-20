@@ -504,6 +504,8 @@ action = "warn"
 gatekeeper_url = "{{ env.GATEKEEPER_URL | default("") }}"
 claims_namespace = "{{ env.OMNI_CLAIMS_NAMESPACE | default("https://manifold.omni.dev/@omni/claims") }}"
 webhook_secret = "{{ env.AI_SAMPLES_WEBHOOK_SECRET | default("") }}"
+# Omni products whose calls may be captured (their keys' app ids)
+app_ids = "{{ env.AI_SAMPLES_APP_IDS | default("") }}"
 
 [ai_samples.storage]
 endpoint = "{{ env.AI_SAMPLES_S3_ENDPOINT | default("") }}"

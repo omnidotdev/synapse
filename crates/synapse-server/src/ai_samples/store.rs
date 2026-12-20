@@ -20,7 +20,7 @@ use futures_util::StreamExt;
 use secrecy::ExposeSecret;
 use synapse_config::AiSamplesStorageConfig;
 
-use super::sample::is_subject_prefix;
+use super::sample::{ERASURE_MARKER_PREFIX, ScheduledErasure, is_subject_prefix};
 
 /// Objects deleted concurrently while erasing
 const DELETE_CONCURRENCY: usize = 8;
@@ -64,6 +64,24 @@ pub trait SampleStore: Send + Sync {
     /// Delete every object under `prefix`, which must be exactly one
     /// subject's prefix (`v1/{subject}/`); answers how many were deleted
     async fn delete_prefix(&self, prefix: &str) -> Result<usize, StoreError>;
+
+    /// Record a later erasure pass, kept until [`Self::clear_erasure`]
+    async fn schedule_erasure(&self, erasure: &ScheduledErasure) -> Result<(), StoreError>;
+
+    /// The recorded erasure passes due by `now` (Unix seconds), earliest
+    /// first, up to one listing page
+    async fn due_erasures(&self, now: u64) -> Result<Vec<ScheduledErasure>, StoreError>;
+
+    /// Remove a recorded erasure pass once it ran
+    async fn clear_erasure(&self, erasure: &ScheduledErasure) -> Result<(), StoreError>;
+}
+
+/// The erasures among `keys` that are due by `now`
+fn due_among(keys: impl IntoIterator<Item = String>, now: u64) -> Vec<ScheduledErasure> {
+    keys.into_iter()
+        .filter_map(|key| ScheduledErasure::parse(&key))
+        .filter(|erasure| erasure.due <= now)
+        .collect()
 }
 
 /// In-memory store, for tests and local development
@@ -103,6 +121,26 @@ impl SampleStore for MemorySampleStore {
         let before = objects.len();
         objects.retain(|key, _| !key.starts_with(prefix));
         Ok(before - objects.len())
+    }
+
+    async fn schedule_erasure(&self, erasure: &ScheduledErasure) -> Result<(), StoreError> {
+        self.lock().insert(erasure.key.clone(), Vec::new());
+        Ok(())
+    }
+
+    async fn due_erasures(&self, now: u64) -> Result<Vec<ScheduledErasure>, StoreError> {
+        let keys: Vec<String> = self
+            .lock()
+            .keys()
+            .filter(|key| key.starts_with(ERASURE_MARKER_PREFIX))
+            .cloned()
+            .collect();
+        Ok(due_among(keys, now))
+    }
+
+    async fn clear_erasure(&self, erasure: &ScheduledErasure) -> Result<(), StoreError> {
+        self.lock().remove(&erasure.key);
+        Ok(())
     }
 }
 
@@ -292,6 +330,22 @@ impl SampleStore for S3SampleStore {
         }
         Err(StoreError::Incomplete)
     }
+
+    async fn schedule_erasure(&self, erasure: &ScheduledErasure) -> Result<(), StoreError> {
+        self.put(&erasure.key, b"{}".to_vec()).await
+    }
+
+    async fn due_erasures(&self, now: u64) -> Result<Vec<ScheduledErasure>, StoreError> {
+        Ok(due_among(self.list(ERASURE_MARKER_PREFIX).await?, now))
+    }
+
+    async fn clear_erasure(&self, erasure: &ScheduledErasure) -> Result<(), StoreError> {
+        // Only ever a marker key, never a sample
+        if ScheduledErasure::parse(&erasure.key).is_none() {
+            return Err(StoreError::UnsafePrefix);
+        }
+        self.delete(&erasure.key).await
+    }
 }
 
 /// The `<Key>` values of a `ListObjectsV2` response
@@ -432,6 +486,48 @@ mod tests {
         ));
         assert!(matches!(
             store.delete_prefix("v1/").await,
+            Err(StoreError::UnsafePrefix)
+        ));
+    }
+
+    #[tokio::test]
+    async fn s3_scheduled_erasures_are_listed_due_first_and_cleared() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/omni-ai-samples/erasures/000000000100/usr_1"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let page = "<ListBucketResult><Contents><Key>erasures/000000000100/usr_1</Key></Contents>\
+                    <Contents><Key>erasures/000000000500/usr_2</Key></Contents>\
+                    <Contents><Key>erasures/junk</Key></Contents></ListBucketResult>";
+        Mock::given(method("GET"))
+            .and(path("/omni-ai-samples"))
+            .and(query_param("prefix", "erasures/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(page))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/omni-ai-samples/erasures/000000000100/usr_1"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let store = S3SampleStore::new(&config(&server.uri())).unwrap();
+        let erasure = ScheduledErasure::new("usr_1", 100).unwrap();
+        store.schedule_erasure(&erasure).await.unwrap();
+        assert_eq!(store.due_erasures(200).await.unwrap(), std::slice::from_ref(&erasure));
+        store.clear_erasure(&erasure).await.unwrap();
+
+        let forged = ScheduledErasure {
+            key: "v1/usr_1/2026/12/18/a.json".to_owned(),
+            subject: "usr_1".to_owned(),
+            due: 0,
+        };
+        assert!(matches!(
+            store.clear_erasure(&forged).await,
             Err(StoreError::UnsafePrefix)
         ));
     }

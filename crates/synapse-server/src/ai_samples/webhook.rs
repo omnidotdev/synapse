@@ -1,14 +1,19 @@
 //! Erasure webhook: `POST /webhooks/ai-samples`
 //!
 //! Vortex delivers `CloudEvents` in envelope mode (`{"type","time","subject",
-//! "data"}`), signed with HMAC-SHA256 (lowercase hex of the raw body) in
-//! `x-vortex-signature`. A withdrawal of the `ai_training` consent or a
-//! deleted account erases every sample of that user, then erases once more
-//! a little later to catch a capture that was in flight. Storage failures
-//! answer 500 so Vortex retries; erasure is idempotent
+//! "data"}`). Each delivery is signed with HMAC-SHA256 over
+//! `<timestamp>.<raw body>` (lowercase hex in `X-Vortex-Signature-V2`, the
+//! Unix-seconds timestamp in `X-Vortex-Timestamp`), and a delivery whose
+//! timestamp is outside the replay window is refused. A withdrawal of the
+//! `ai_training` consent or a deleted account erases every sample of that
+//! user, then records a second pass in storage that the erasure sweeper
+//! runs a little later, to catch a capture that was in flight. The second
+//! pass is retried until it succeeds, across restarts. Storage failures
+//! answer 500 so Vortex retries; erasure is idempotent, so a replay within
+//! the window can only erase again
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -18,18 +23,28 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::consent::ConsentResolver;
-use super::sample::{is_valid_subject, subject_prefix};
+use super::sample::{ScheduledErasure, is_valid_subject, subject_prefix};
 use super::store::SampleStore;
 use crate::invalidate::constant_time_eq;
 
 /// Path the erasure webhook is served on
 pub const ERASURE_WEBHOOK_PATH: &str = "/webhooks/ai-samples";
 
-/// Header carrying the delivery's signature
-const SIGNATURE_HEADER: &str = "x-vortex-signature";
+/// Header carrying the delivery's signing time, in Unix seconds
+const TIMESTAMP_HEADER: &str = "x-vortex-timestamp";
+
+/// Header carrying the HMAC over `<timestamp>.<body>`
+const SIGNATURE_HEADER: &str = "x-vortex-signature-v2";
+
+/// How far a delivery's timestamp may sit from this server's clock, in
+/// seconds (Vortex signs every attempt, retries included, afresh)
+const REPLAY_WINDOW_SECS: u64 = 300;
 
 /// Delay before the second erasure pass
 pub const SECOND_PASS_DELAY: Duration = Duration::from_secs(120);
+
+/// How often the sweeper runs due erasure passes
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Shared state of the erasure webhook
 #[derive(Clone)]
@@ -80,16 +95,35 @@ fn classify(envelope: &Envelope) -> Action {
         .map_or(Action::InvalidSubject, |subject| Action::Erase(subject.to_owned()))
 }
 
-/// Whether `signature` is the HMAC-SHA256 of `body` under `secret`
-fn signature_valid(secret: &SecretString, body: &[u8], signature: &str) -> bool {
+/// The current time in Unix seconds
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Whether `signature` is the HMAC-SHA256 of `<timestamp>.<body>` under
+/// `secret`, and `timestamp` (whole Unix seconds) is within the replay
+/// window of `now`
+fn signature_valid(secret: &SecretString, body: &[u8], timestamp: &str, signature: &str, now: u64) -> bool {
+    let timestamp = timestamp.trim();
+    if timestamp.is_empty() || timestamp.len() > 12 || !timestamp.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(sent) = timestamp.parse::<u64>() else {
+        return false;
+    };
+    if sent.abs_diff(now) > REPLAY_WINDOW_SECS {
+        return false;
+    }
+
     let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret.expose_secret().as_bytes());
-    let expected = hex::encode(aws_lc_rs::hmac::sign(&key, body).as_ref());
-    let provided = signature.trim();
-    let provided = provided
-        .strip_prefix("sha256=")
-        .unwrap_or(provided)
-        .to_ascii_lowercase();
-    constant_time_eq(&provided, &expected)
+    let mut context = aws_lc_rs::hmac::Context::with_key(&key);
+    context.update(timestamp.as_bytes());
+    context.update(b".");
+    context.update(body);
+    let expected = hex::encode(context.sign().as_ref());
+    constant_time_eq(&signature.trim().to_ascii_lowercase(), &expected)
 }
 
 /// Handle an erasure delivery
@@ -98,10 +132,11 @@ pub async fn erasure_webhook_handler(State(state): State<ErasureState>, headers:
         return StatusCode::SERVICE_UNAVAILABLE;
     };
 
-    let signed = headers
-        .get(SIGNATURE_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|signature| signature_valid(secret, &body, signature));
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let signed = match (header(TIMESTAMP_HEADER), header(SIGNATURE_HEADER)) {
+        (Some(timestamp), Some(signature)) => signature_valid(secret, &body, timestamp, signature, unix_now()),
+        _ => false,
+    };
     if !signed {
         return StatusCode::UNAUTHORIZED;
     }
@@ -136,20 +171,67 @@ pub async fn erasure_webhook_handler(State(state): State<ErasureState>, headers:
         }
     }
 
-    // A capture in flight during the withdrawal may still land, so erase
-    // once more after it has had time to finish
-    let store = Arc::clone(store);
-    let delay = state.second_pass_delay;
-    tokio::spawn(async move {
-        tokio::time::sleep(delay).await;
-        match store.delete_prefix(&prefix).await {
-            Ok(0) => {}
-            Ok(deleted) => tracing::info!(deleted, "erased late AI training samples"),
-            Err(e) => tracing::warn!(error = %e, "second AI sample erasure pass failed"),
-        }
-    });
+    // A capture in flight during the withdrawal may still land, so record a
+    // second pass for the sweeper. Unrecorded, the delivery is retried
+    let due = unix_now().saturating_add(state.second_pass_delay.as_secs());
+    let Some(second_pass) = ScheduledErasure::new(&subject, due) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if let Err(e) = store.schedule_erasure(&second_pass).await {
+        tracing::warn!(error = %e, "AI sample second erasure pass not recorded, delivery will be retried");
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
 
     StatusCode::OK
+}
+
+/// Run every recorded erasure pass due by `now`, clearing each one that
+/// succeeded; a failed pass stays recorded and runs again on the next sweep.
+/// Answers how many passes are still pending among those due
+pub async fn sweep_due_erasures(store: &dyn SampleStore, now: u64) -> usize {
+    let due = match store.due_erasures(now).await {
+        Ok(due) => due,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not list due AI sample erasures, will retry");
+            return 0;
+        }
+    };
+    let mut pending = 0;
+    for erasure in due {
+        let Some(prefix) = subject_prefix(&erasure.subject) else {
+            continue;
+        };
+        match store.delete_prefix(&prefix).await {
+            Ok(deleted) => {
+                if deleted > 0 {
+                    tracing::info!(deleted, "erased late AI training samples");
+                }
+                if let Err(e) = store.clear_erasure(&erasure).await {
+                    // Running the pass again is harmless
+                    tracing::warn!(error = %e, "AI sample erasure pass ran but was not cleared, will rerun");
+                    pending += 1;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "second AI sample erasure pass failed, will retry");
+                pending += 1;
+            }
+        }
+    }
+    pending
+}
+
+/// Run due erasure passes every `interval`, starting at once (so passes
+/// recorded before a restart run promptly)
+pub fn spawn_erasure_sweeper(store: Arc<dyn SampleStore>, interval: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(interval);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            sweep_due_erasures(store.as_ref(), unix_now()).await;
+        }
+    })
 }
 
 #[cfg(test)]
@@ -165,9 +247,16 @@ mod tests {
 
     const SECRET: &str = "whsec_test";
 
-    fn sign(body: &str) -> String {
+    /// The V2 signature of `body` at `timestamp`, as Vortex computes it
+    fn sign_at(body: &str, timestamp: u64) -> String {
         let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, SECRET.as_bytes());
-        hex::encode(aws_lc_rs::hmac::sign(&key, body.as_bytes()).as_ref())
+        hex::encode(aws_lc_rs::hmac::sign(&key, format!("{timestamp}.{body}").as_bytes()).as_ref())
+    }
+
+    /// Signature headers for `body`, signed now
+    fn sign(body: &str) -> (String, String) {
+        let now = unix_now();
+        (now.to_string(), sign_at(body, now))
     }
 
     fn envelope(value: Value) -> Envelope {
@@ -197,10 +286,12 @@ mod tests {
             })
     }
 
-    async fn deliver(router: Router, body: &str, signature: Option<&str>) -> StatusCode {
+    async fn deliver(router: Router, body: &str, signed: Option<&(String, String)>) -> StatusCode {
         let mut request = http::Request::post(ERASURE_WEBHOOK_PATH).header("content-type", "application/json");
-        if let Some(signature) = signature {
-            request = request.header(SIGNATURE_HEADER, signature);
+        if let Some((timestamp, signature)) = signed {
+            request = request
+                .header("X-Vortex-Timestamp", timestamp)
+                .header("X-Vortex-Signature-V2", signature);
         }
         router
             .oneshot(request.body(Body::from(body.to_owned())).unwrap())
@@ -210,16 +301,53 @@ mod tests {
     }
 
     #[test]
-    fn signatures_are_verified() {
+    fn signatures_bind_the_timestamp_and_body() {
         let secret = SecretString::from(SECRET.to_owned());
         let body = br#"{"type":"x"}"#;
-        let good = sign(r#"{"type":"x"}"#);
-        assert!(signature_valid(&secret, body, &good));
-        assert!(signature_valid(&secret, body, &good.to_uppercase()));
-        assert!(signature_valid(&secret, body, &format!("sha256={good}")));
-        assert!(!signature_valid(&secret, br#"{"type":"y"}"#, &good));
-        assert!(!signature_valid(&SecretString::from("other".to_owned()), body, &good));
-        assert!(!signature_valid(&secret, body, ""));
+        let now = 1_766_000_000;
+        let good = sign_at(r#"{"type":"x"}"#, now);
+        let ts = now.to_string();
+        assert!(signature_valid(&secret, body, &ts, &good, now));
+        assert!(signature_valid(&secret, body, &ts, &good.to_uppercase(), now));
+        // Matches Vortex's signer byte for byte: HMAC-SHA256 over
+        // `<timestamp>.<body>`, lowercase hex (vector computed independently)
+        assert_eq!(good, "3cfb1274fe55657348facaf4bc958369a9558ea989ab107c2e0e76cdabc8a057");
+        assert!(!signature_valid(&secret, br#"{"type":"y"}"#, &ts, &good, now));
+        assert!(!signature_valid(&secret, body, &(now + 1).to_string(), &good, now));
+        assert!(!signature_valid(
+            &SecretString::from("other".to_owned()),
+            body,
+            &ts,
+            &good,
+            now
+        ));
+        assert!(!signature_valid(&secret, body, &ts, "", now));
+        for bad_timestamp in ["", "-1", "1.5", "abc", "1766000000000"] {
+            assert!(
+                !signature_valid(&secret, body, bad_timestamp, &good, now),
+                "{bad_timestamp}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_delivery_outside_the_replay_window_is_refused() {
+        let secret = SecretString::from(SECRET.to_owned());
+        let body = br#"{"type":"x"}"#;
+        let now = 1_766_000_000;
+        for (sent, accepted) in [
+            (now - REPLAY_WINDOW_SECS, true),
+            (now + REPLAY_WINDOW_SECS, true),
+            (now - REPLAY_WINDOW_SECS - 1, false),
+            (now + REPLAY_WINDOW_SECS + 1, false),
+        ] {
+            let signature = sign_at(r#"{"type":"x"}"#, sent);
+            assert_eq!(
+                signature_valid(&secret, body, &sent.to_string(), &signature, now),
+                accepted,
+                "sent at {sent}"
+            );
+        }
     }
 
     #[test]
@@ -279,10 +407,24 @@ mod tests {
             deliver(router(Some(SECRET), Some(Arc::clone(&store))), body, None).await,
             StatusCode::UNAUTHORIZED
         );
-        assert_eq!(
-            deliver(router(Some(SECRET), Some(Arc::clone(&store))), body, Some("deadbeef")).await,
-            StatusCode::UNAUTHORIZED
-        );
+        let now = unix_now();
+        let refused = [
+            // Wrong signature
+            (now.to_string(), "deadbeef".to_owned()),
+            // The body-only signature is not enough
+            (now.to_string(), {
+                let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, SECRET.as_bytes());
+                hex::encode(aws_lc_rs::hmac::sign(&key, body.as_bytes()).as_ref())
+            }),
+            // A captured delivery replayed after the window
+            ((now - 600).to_string(), sign_at(body, now - 600)),
+        ];
+        for signed in &refused {
+            assert_eq!(
+                deliver(router(Some(SECRET), Some(Arc::clone(&store))), body, Some(signed)).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
         assert_eq!(store.keys().len(), 3);
     }
 
@@ -305,11 +447,16 @@ mod tests {
                 StatusCode::OK
             );
         }
-        assert_eq!(store.keys(), ["v1/usr_10/2026/12/18/c.json"]);
+        assert_eq!(samples(&store), ["v1/usr_10/2026/12/18/c.json"]);
+    }
+
+    /// Stored sample keys, leaving out recorded erasure passes
+    fn samples(store: &MemorySampleStore) -> Vec<String> {
+        store.keys().into_iter().filter(|key| key.starts_with("v1/")).collect()
     }
 
     #[tokio::test]
-    async fn the_second_pass_erases_a_late_capture() {
+    async fn the_second_pass_is_recorded_and_erases_a_late_capture() {
         let store = seeded().await;
         let body = r#"{"type":"gatekeeper.user.deleted","data":{"userId":"usr_1"}}"#;
         assert_eq!(
@@ -320,8 +467,107 @@ mod tests {
             .put("v1/usr_1/2026/12/18/late.json", b"{}".to_vec())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(store.keys(), ["v1/usr_10/2026/12/18/c.json"]);
+
+        // Not due yet: nothing runs
+        let now = unix_now();
+        assert_eq!(sweep_due_erasures(store.as_ref(), now - 60).await, 0);
+        assert_eq!(samples(&store).len(), 2);
+
+        assert_eq!(sweep_due_erasures(store.as_ref(), now + 60).await, 0);
+        assert_eq!(
+            store.keys(),
+            ["v1/usr_10/2026/12/18/c.json"],
+            "the pass ran and was cleared"
+        );
+    }
+
+    /// A store whose erasures fail a given number of times
+    struct FlakyStore {
+        inner: MemorySampleStore,
+        failures: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SampleStore for FlakyStore {
+        async fn put(&self, key: &str, body: Vec<u8>) -> Result<(), super::super::StoreError> {
+            self.inner.put(key, body).await
+        }
+
+        async fn delete_prefix(&self, prefix: &str) -> Result<usize, super::super::StoreError> {
+            let failing = self
+                .failures
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok();
+            if failing {
+                return Err(super::super::StoreError::Status {
+                    status: 503,
+                    operation: "list",
+                });
+            }
+            self.inner.delete_prefix(prefix).await
+        }
+
+        async fn schedule_erasure(&self, erasure: &ScheduledErasure) -> Result<(), super::super::StoreError> {
+            self.inner.schedule_erasure(erasure).await
+        }
+
+        async fn due_erasures(&self, now: u64) -> Result<Vec<ScheduledErasure>, super::super::StoreError> {
+            self.inner.due_erasures(now).await
+        }
+
+        async fn clear_erasure(&self, erasure: &ScheduledErasure) -> Result<(), super::super::StoreError> {
+            self.inner.clear_erasure(erasure).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_second_pass_stays_recorded_until_it_succeeds() {
+        let store = FlakyStore {
+            inner: MemorySampleStore::default(),
+            failures: std::sync::atomic::AtomicUsize::new(2),
+        };
+        store
+            .put("v1/usr_1/2026/12/18/late.json", b"{}".to_vec())
+            .await
+            .unwrap();
+        store
+            .schedule_erasure(&ScheduledErasure::new("usr_1", 100).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(sweep_due_erasures(&store, 200).await, 1);
+        assert_eq!(sweep_due_erasures(&store, 200).await, 1);
+        assert_eq!(store.inner.keys().len(), 2, "still recorded, nothing lost");
+        assert_eq!(sweep_due_erasures(&store, 200).await, 0);
+        assert!(store.inner.keys().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_sweeper_runs_recorded_passes_on_its_own() {
+        let store = Arc::new(MemorySampleStore::default());
+        store
+            .put("v1/usr_1/2026/12/18/late.json", b"{}".to_vec())
+            .await
+            .unwrap();
+        store
+            .schedule_erasure(&ScheduledErasure::new("usr_1", 0).unwrap())
+            .await
+            .unwrap();
+        let sweeper = spawn_erasure_sweeper(Arc::clone(&store) as Arc<dyn SampleStore>, Duration::from_secs(30));
+        // The first sweep runs at once, so a pass recorded before a restart
+        // is not left waiting
+        for _ in 0..50 {
+            if store.keys().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(store.keys().is_empty());
+        sweeper.abort();
     }
 
     #[tokio::test]

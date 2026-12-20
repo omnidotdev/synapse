@@ -1,11 +1,13 @@
 //! Verification of the end user's Gatekeeper JWT against its JWKS
 //!
-//! Supports `EdDSA` (Ed25519, what Gatekeeper signs with), `RS256`, and
-//! `ES256`. The audience is not checked: tokens are minted for each
-//! product's own resource, and the token is only ever used here to learn
-//! the user's consent, which is then confirmed live at the userinfo endpoint
+//! Only `EdDSA` over Ed25519 is accepted, the one algorithm Gatekeeper signs
+//! with, so a token can never pick a weaker or confusable algorithm. The
+//! audience is not checked: tokens are minted for each product's own
+//! resource, a token is only read on calls made with a whitelisted Omni
+//! product's key, and it is only ever used here to learn the user's consent,
+//! which is then confirmed live at the userinfo endpoint
 
-use aws_lc_rs::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};
+use aws_lc_rs::signature::{self, UnparsedPublicKey};
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use serde::Deserialize;
@@ -51,26 +53,12 @@ pub struct Jwk {
     pub crv: Option<String>,
     #[serde(default)]
     pub x: Option<String>,
-    #[serde(default)]
-    pub y: Option<String>,
-    #[serde(default)]
-    pub n: Option<String>,
-    #[serde(default)]
-    pub e: Option<String>,
 }
 
 /// A JSON Web Key Set
 #[derive(Debug, Clone, Deserialize)]
 pub struct JwkSet {
     pub keys: Vec<Jwk>,
-}
-
-/// Signing algorithms accepted
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Algorithm {
-    EdDsa,
-    Rs256,
-    Es256,
 }
 
 #[derive(Deserialize)]
@@ -123,12 +111,10 @@ pub fn verify(token: &str, keys: &[Jwk], issuer: &str, now: u64) -> Result<Verif
     };
 
     let header: Header = decode_json(header_b64)?;
-    let algorithm = match header.alg.as_str() {
-        "EdDSA" | "Ed25519" => Algorithm::EdDsa,
-        "RS256" => Algorithm::Rs256,
-        "ES256" => Algorithm::Es256,
-        _ => return Err(JwtError::UnsupportedAlgorithm),
-    };
+    // `Ed25519` is the fully specified name of the same algorithm (RFC 9864)
+    if !matches!(header.alg.as_str(), "EdDSA" | "Ed25519") {
+        return Err(JwtError::UnsupportedAlgorithm);
+    }
     let signature = B64URL.decode(signature_b64).map_err(|_| JwtError::Malformed)?;
     let message_len = header_b64.len() + 1 + payload_b64.len();
     let message = &token.as_bytes()[..message_len];
@@ -136,12 +122,12 @@ pub fn verify(token: &str, keys: &[Jwk], issuer: &str, now: u64) -> Result<Verif
     let mut candidates = keys
         .iter()
         .filter(|key| header.kid.is_none() || key.kid == header.kid)
-        .filter(|key| key_matches(key, algorithm))
+        .filter(|key| is_ed25519(key))
         .peekable();
     if candidates.peek().is_none() {
         return Err(JwtError::UnknownKey);
     }
-    if !candidates.any(|key| verify_with(key, algorithm, message, &signature)) {
+    if !candidates.any(|key| verify_with(key, message, &signature)) {
         return Err(JwtError::BadSignature);
     }
 
@@ -168,41 +154,16 @@ pub fn verify(token: &str, keys: &[Jwk], issuer: &str, now: u64) -> Result<Verif
     Ok(VerifiedToken { sub, exp, claims })
 }
 
-fn key_matches(key: &Jwk, algorithm: Algorithm) -> bool {
-    match algorithm {
-        Algorithm::EdDsa => key.kty == "OKP" && key.crv.as_deref() == Some("Ed25519"),
-        Algorithm::Rs256 => key.kty == "RSA",
-        Algorithm::Es256 => key.kty == "EC" && key.crv.as_deref() == Some("P-256"),
-    }
+fn is_ed25519(key: &Jwk) -> bool {
+    key.kty == "OKP" && key.crv.as_deref() == Some("Ed25519")
 }
 
-fn verify_with(key: &Jwk, algorithm: Algorithm, message: &[u8], sig: &[u8]) -> bool {
-    let decode = |field: Option<&String>| field.and_then(|v| B64URL.decode(v).ok());
-    match algorithm {
-        Algorithm::EdDsa => decode(key.x.as_ref()).is_some_and(|x| {
-            UnparsedPublicKey::new(&signature::ED25519, x)
-                .verify(message, sig)
-                .is_ok()
-        }),
-        Algorithm::Rs256 => match (decode(key.n.as_ref()), decode(key.e.as_ref())) {
-            (Some(n), Some(e)) => RsaPublicKeyComponents { n, e }
-                .verify(&signature::RSA_PKCS1_2048_8192_SHA256, message, sig)
-                .is_ok(),
-            _ => false,
-        },
-        Algorithm::Es256 => match (decode(key.x.as_ref()), decode(key.y.as_ref())) {
-            (Some(x), Some(y)) if x.len() == 32 && y.len() == 32 => {
-                let mut point = Vec::with_capacity(65);
-                point.push(0x04);
-                point.extend_from_slice(&x);
-                point.extend_from_slice(&y);
-                UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, point)
-                    .verify(message, sig)
-                    .is_ok()
-            }
-            _ => false,
-        },
-    }
+fn verify_with(key: &Jwk, message: &[u8], sig: &[u8]) -> bool {
+    key.x.as_ref().and_then(|x| B64URL.decode(x).ok()).is_some_and(|x| {
+        UnparsedPublicKey::new(&signature::ED25519, x)
+            .verify(message, sig)
+            .is_ok()
+    })
 }
 
 fn decode_json<T: serde::de::DeserializeOwned>(segment: &str) -> Result<T, JwtError> {
@@ -338,6 +299,19 @@ mod tests {
             verify(&none_alg, &keys(&key), ISSUER, now()).unwrap_err(),
             JwtError::UnsupportedAlgorithm
         );
+
+        // Only EdDSA is accepted, even with a matching key id
+        for alg in ["RS256", "ES256", "HS256", "PS256"] {
+            let token = key.sign(&json!({ "iss": ISSUER, "sub": "u", "exp": now() + 300 }));
+            let mut parts: Vec<String> = token.split('.').map(str::to_owned).collect();
+            parts[0] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(json!({ "alg": alg, "typ": "JWT", "kid": "k1" }).to_string());
+            assert_eq!(
+                verify(&parts.join("."), &keys(&key), ISSUER, now()).unwrap_err(),
+                JwtError::UnsupportedAlgorithm,
+                "{alg} is refused"
+            );
+        }
     }
 
     #[test]

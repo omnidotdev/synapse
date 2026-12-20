@@ -3,7 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing};
@@ -30,6 +30,31 @@ use crate::types::{CompletionRequest, RequestCost, StreamEvent};
 /// own request size limits
 pub const REQUEST_BODY_LIMIT_BYTES: usize = 32 << 20;
 
+/// A JSON body, read exactly as [`Json`] reads it (same content type check,
+/// limits, and rejections), along with its size in bytes as received,
+/// whether it came with a `Content-Length` or chunked
+struct SizedJson<T>(T, usize);
+
+impl<S, T> FromRequest<S> for SizedJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = request.into_parts();
+        let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let len = bytes.len();
+        let Json(value) = Json::<T>::from_request(Request::from_parts(parts, Body::from(bytes)), state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        Ok(Self(value, len))
+    }
+}
+
 /// Build the LLM router with all endpoints
 pub fn llm_router(state: LlmState) -> Router {
     Router::new()
@@ -53,7 +78,7 @@ pub fn llm_router(state: LlmState) -> Router {
 async fn openai_chat_completions(
     State(state): State<LlmState>,
     axum::Extension(context): axum::Extension<RequestContext>,
-    Json(wire_request): Json<OpenAiRequest>,
+    SizedJson(wire_request, body_len): SizedJson<OpenAiRequest>,
 ) -> Response {
     let is_stream = wire_request.stream.unwrap_or(false);
 
@@ -61,9 +86,13 @@ async fn openai_chat_completions(
         return error_to_openai_response(LlmError::InvalidRequest("messages array cannot be empty".to_owned()));
     }
 
-    let capture = PendingCapture::begin(state.sample_sink(), &context, CaptureEndpoint::ChatCompletions, || {
-        capture::openai_prompt(&wire_request)
-    });
+    let capture = PendingCapture::begin(
+        state.sample_sink(),
+        &context,
+        CaptureEndpoint::ChatCompletions,
+        body_len,
+        || capture::openai_prompt(&wire_request),
+    );
     let internal_request: CompletionRequest = wire_request.into();
     let (context, charges) = with_charge_ledger(context);
 
@@ -304,9 +333,13 @@ async fn anthropic_messages(
     flatten_system(&mut value);
     // Read from the body as the gateway parsed it, which is what a
     // passthrough forwards
-    let capture = PendingCapture::begin(state.sample_sink(), &context, CaptureEndpoint::Messages, || {
-        capture::anthropic_prompt(&value)
-    });
+    let capture = PendingCapture::begin(
+        state.sample_sink(),
+        &context,
+        CaptureEndpoint::Messages,
+        body.len(),
+        || capture::anthropic_prompt(&value),
+    );
     let (mut internal_request, unreadable) = match AnthropicRequest::deserialize(&value) {
         Ok(wire_request) => {
             if wire_request.messages.is_empty() {

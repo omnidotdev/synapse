@@ -26,7 +26,10 @@ use synapse_config::AiSamplesConfig;
 use synapse_llm::capture::{SampleSink, USER_TOKEN_HEADER, UserToken};
 
 pub use store::{MemorySampleStore, S3SampleStore, SampleStore, StoreError};
-pub(crate) use webhook::{ERASURE_WEBHOOK_PATH, ErasureState, SECOND_PASS_DELAY, erasure_webhook_handler};
+pub(crate) use webhook::{
+    ERASURE_WEBHOOK_PATH, ErasureState, SECOND_PASS_DELAY, SWEEP_INTERVAL, erasure_webhook_handler,
+    spawn_erasure_sweeper,
+};
 
 /// Longest user token accepted
 const MAX_TOKEN_LEN: usize = 8192;
@@ -43,10 +46,10 @@ impl AiSamples {
     /// Set up capture and erasure from `config`, writing to `store_override`
     /// instead of the configured bucket when given
     ///
-    /// Capture needs storage, the identity provider, and the erasure webhook
-    /// secret (a sample is never kept that could not be erased on request).
-    /// Anything missing disables it with one warning; the gateway always
-    /// boots
+    /// Capture needs storage, the identity provider, the erasure webhook
+    /// secret (a sample is never kept that could not be erased on request),
+    /// and the products it may capture for. Anything missing disables it
+    /// with one warning; the gateway always boots
     pub fn setup(config: Option<&AiSamplesConfig>, store_override: Option<Arc<dyn SampleStore>>) -> Self {
         let disabled = Self {
             sink: None,
@@ -63,6 +66,11 @@ impl AiSamples {
         };
 
         let store = store_override.or_else(|| configured_store(&config.storage));
+        // Recorded second erasure passes run whenever storage is reachable,
+        // including ones recorded before a restart
+        if let Some(ref store) = store {
+            spawn_erasure_sweeper(Arc::clone(store), SWEEP_INTERVAL);
+        }
 
         let secret = config.has_webhook_secret().then(|| config.webhook_secret.clone());
         if store.is_some() && secret.is_none() {
@@ -84,12 +92,21 @@ impl AiSamples {
             }
         };
 
+        let app_ids = config.capture_app_ids();
+        if app_ids.is_empty() && store.is_some() && secret.is_some() && consent.is_some() {
+            tracing::warn!("AI_SAMPLES_APP_IDS not set, AI training sample capture disabled");
+        }
+
         let sink: Option<Arc<dyn SampleSink>> = match (&store, &secret, &consent) {
-            (Some(store), Some(_), Some(consent)) => {
-                tracing::info!("AI training sample capture enabled for consenting users");
+            (Some(store), Some(_), Some(consent)) if !app_ids.is_empty() => {
+                tracing::info!(
+                    products = %app_ids.join(","),
+                    "AI training sample capture enabled for consenting users"
+                );
                 Some(service::CaptureService::spawn(
                     Arc::clone(consent),
                     Arc::clone(store),
+                    app_ids,
                     config.max_sample_bytes,
                 ))
             }
@@ -190,10 +207,21 @@ mod tests {
         let store: Arc<dyn SampleStore> = Arc::new(MemorySampleStore::default());
         let full: AiSamplesConfig = serde_json::from_value(serde_json::json!({
             "gatekeeper_url": "http://127.0.0.1:9",
-            "webhook_secret": "whsec"
+            "webhook_secret": "whsec",
+            "app_ids": "facet"
         }))
         .unwrap();
         assert!(AiSamples::setup(Some(&full), Some(Arc::clone(&store))).sink.is_some());
+
+        // No product to capture for: nothing is captured, erasure still works
+        let no_products: AiSamplesConfig = serde_json::from_value(serde_json::json!({
+            "gatekeeper_url": "http://127.0.0.1:9",
+            "webhook_secret": "whsec"
+        }))
+        .unwrap();
+        let setup = AiSamples::setup(Some(&no_products), Some(Arc::clone(&store)));
+        assert!(setup.sink.is_none());
+        assert!(setup.erasure.secret.is_some() && setup.erasure.store.is_some());
         assert!(AiSamples::setup(None, Some(Arc::clone(&store))).sink.is_none());
         assert!(AiSamples::setup(Some(&full), None).sink.is_none());
 

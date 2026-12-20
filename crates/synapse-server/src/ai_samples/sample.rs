@@ -36,6 +36,45 @@ pub fn is_subject_prefix(prefix: &str) -> bool {
         .is_some_and(is_valid_subject)
 }
 
+/// Where scheduled erasures are recorded, apart from every sample
+pub const ERASURE_MARKER_PREFIX: &str = "erasures/";
+
+/// A later erasure pass recorded for a subject, kept in storage until it
+/// runs so it survives a restart and a failed attempt
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledErasure {
+    /// The marker's storage key
+    pub key: String,
+    /// Whose samples are erased
+    pub subject: String,
+    /// When the pass is due, in Unix seconds
+    pub due: u64,
+}
+
+impl ScheduledErasure {
+    /// A pass for `subject` due at `due`, `None` when the subject is not a
+    /// valid identifier
+    ///
+    /// The key leads with the zero-padded due time, so a listing returns the
+    /// earliest passes first
+    pub fn new(subject: &str, due: u64) -> Option<Self> {
+        is_valid_subject(subject).then(|| Self {
+            key: format!("{ERASURE_MARKER_PREFIX}{due:012}/{subject}"),
+            subject: subject.to_owned(),
+            due,
+        })
+    }
+
+    /// Read a marker back from its storage key, `None` for any other key
+    pub fn parse(key: &str) -> Option<Self> {
+        let (due, subject) = key.strip_prefix(ERASURE_MARKER_PREFIX)?.split_once('/')?;
+        if due.len() != 12 || !due.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Self::new(subject, due.parse().ok()?).filter(|erasure| erasure.key == key)
+    }
+}
+
 /// Why a sample was not built
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SampleError {
@@ -146,6 +185,23 @@ mod tests {
             assert!(subject_prefix(bad).is_none());
         }
         assert_eq!(subject_prefix("usr_1").as_deref(), Some("v1/usr_1/"));
+    }
+
+    #[test]
+    fn scheduled_erasures_round_trip_through_their_key() {
+        let erasure = ScheduledErasure::new("usr_1", 1_766_000_000).unwrap();
+        assert_eq!(erasure.key, "erasures/001766000000/usr_1");
+        assert_eq!(ScheduledErasure::parse(&erasure.key), Some(erasure));
+        assert!(ScheduledErasure::new("a/b", 1).is_none());
+        for key in [
+            "erasures/1766000000/usr_1",
+            "erasures/001766000000/",
+            "erasures/001766000000/a/b",
+            "erasures/00176600000x/usr_1",
+            "v1/usr_1/2026/12/18/a.json",
+        ] {
+            assert!(ScheduledErasure::parse(key).is_none(), "{key}");
+        }
     }
 
     #[test]

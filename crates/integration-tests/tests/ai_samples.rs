@@ -1,7 +1,8 @@
-//! Opt-in AI training sample capture end to end: only a request carrying a
-//! user token that Gatekeeper confirms consented is kept, on both
-//! completion endpoints, streamed or not, translated or passed through to
-//! Anthropic unchanged, and the token never reaches the provider
+//! Opt-in AI training sample capture end to end: only a request made with a
+//! whitelisted Omni product's key, carrying a user token that Gatekeeper
+//! confirms consented, is kept, on both completion endpoints, streamed or
+//! not, translated or passed through to Anthropic unchanged, and the token
+//! never reaches the provider
 
 mod harness;
 
@@ -76,11 +77,53 @@ impl Gatekeeper {
     }
 }
 
+/// A mock synapse-api resolving every key to a key of `app_id` (`None` for
+/// a direct customer's key) that brings its own provider keys, so any test
+/// model may be served
+async fn key_api(app_id: Option<&str>) -> MockServer {
+    let api = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/internal/resolve-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "userId": "11111111-1111-4111-8111-111111111111",
+            "workspaceId": null,
+            "apiKeyId": "22222222-2222-4222-8222-222222222222",
+            "mode": "byok",
+            "plan": "free",
+            "appId": app_id,
+            "providerKeys": [
+                { "provider": "mock", "decryptedKey": "sk-user-own" },
+                { "provider": "anthropic", "decryptedKey": "sk-ant-user-own" }
+            ]
+        })))
+        .mount(&api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/internal/report-usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "recorded": 1, "skipped": 0 })))
+        .mount(&api)
+        .await;
+    api
+}
+
+/// Authenticate the gateway's callers against `api`
+fn with_key_api(config: &mut Config, api: &MockServer) {
+    config.auth = Some(
+        serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "api_url": api.uri(),
+            "gateway_secret": "gateway-secret"
+        }))
+        .unwrap(),
+    );
+}
+
 /// A running gateway writing samples to `store`
 struct Gateway {
     base: String,
     client: reqwest::Client,
     shutdown: CancellationToken,
+    _key_api: Option<MockServer>,
 }
 
 impl Drop for Gateway {
@@ -90,12 +133,22 @@ impl Drop for Gateway {
 }
 
 impl Gateway {
+    /// Start a gateway capturing for Facet only; callers authenticate with
+    /// a Facet key unless `config` already sets up authentication
     async fn start(mut config: Config, gatekeeper: &Gatekeeper, store: Arc<MemorySampleStore>) -> Self {
+        let key_api = if config.auth.is_none() {
+            let api = key_api(Some("facet")).await;
+            with_key_api(&mut config, &api);
+            Some(api)
+        } else {
+            None
+        };
         config.ai_samples = Some(
             serde_json::from_value(serde_json::json!({
                 "gatekeeper_url": gatekeeper.server.uri(),
                 "issuer": ISSUER,
                 "webhook_secret": "whsec_test",
+                "app_ids": "facet",
             }))
             .unwrap(),
         );
@@ -115,11 +168,16 @@ impl Gateway {
             base: format!("http://{addr}"),
             client: reqwest::Client::new(),
             shutdown,
+            _key_api: key_api,
         }
     }
 
     async fn post(&self, path: &str, body: &serde_json::Value, user_token: Option<&str>) -> reqwest::Response {
-        let mut request = self.client.post(format!("{}{path}", self.base)).json(body);
+        let mut request = self
+            .client
+            .post(format!("{}{path}", self.base))
+            .bearer_auth("synapse_test_key")
+            .json(body);
         if let Some(token) = user_token {
             request = request.header(USER_TOKEN_HEADER, token);
         }
@@ -248,7 +306,7 @@ async fn a_consenting_user_is_captured_on_both_endpoints_streamed_or_not() {
     let samples: Vec<serde_json::Value> = keys.iter().map(|key| sample(&store, key)).collect();
     for sample in &samples {
         assert_eq!(sample["schema"], "omni-ai-sample/v1");
-        assert_eq!(sample["product"], "synapse");
+        assert_eq!(sample["product"], "facet");
         assert!(sample["model"].as_str().is_some_and(|m| !m.is_empty()));
         let text = sample.to_string();
         assert!(!text.contains(&token), "the token is never stored");
@@ -278,6 +336,102 @@ async fn a_consenting_user_is_captured_on_both_endpoints_streamed_or_not() {
         assert_eq!(sample["output"]["content"][0]["type"], "text");
         assert!(sample["output"]["stopReason"].is_string());
     }
+}
+
+#[tokio::test]
+async fn only_whitelisted_omni_product_keys_are_captured() {
+    let mock = MockLlm::start().await.unwrap();
+    let gatekeeper = Gatekeeper::start().await;
+    let token = gatekeeper.jwt("usr_yes", true);
+    gatekeeper
+        .userinfo(&token, serde_json::json!({ "sub": "usr_yes", CLAIM: true }))
+        .await;
+
+    // A direct customer's key (no product) and a product not whitelisted
+    for app_id in [None, Some("third-party")] {
+        let api = key_api(app_id).await;
+        let mut config = ConfigBuilder::new()
+            .with_openai_provider("mock", &mock.base_url())
+            .build();
+        with_key_api(&mut config, &api);
+        let store = Arc::new(MemorySampleStore::default());
+        let gateway = Gateway::start(config, &gatekeeper, Arc::clone(&store)).await;
+
+        gateway.post("/v1/chat/completions", &chat(false), Some(&token)).await;
+        gateway.post("/v1/messages", &messages(false), Some(&token)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            store.keys().is_empty(),
+            "{app_id:?} is never captured: {:?}",
+            store.keys()
+        );
+
+        // Gatekeeper is never even asked about the user
+        let userinfo_calls = gatekeeper
+            .server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/oauth2/userinfo")
+            .count();
+        assert_eq!(userinfo_calls, 0, "{app_id:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_prompt_is_never_captured_even_when_chunked() {
+    let mock = MockLlm::start().await.unwrap();
+    let gatekeeper = Gatekeeper::start().await;
+    let token = gatekeeper.jwt("usr_yes", true);
+    gatekeeper
+        .userinfo(&token, serde_json::json!({ "sub": "usr_yes", CLAIM: true }))
+        .await;
+
+    let store = Arc::new(MemorySampleStore::default());
+    let config = ConfigBuilder::new()
+        .with_openai_provider("mock", &mock.base_url())
+        .build();
+    let gateway = Gateway::start(config, &gatekeeper, Arc::clone(&store)).await;
+
+    // A text prompt over the 1 MiB sample limit, sent without a
+    // Content-Length, on both endpoints
+    let long_text = "x".repeat(3 << 19);
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            serde_json::json!({ "model": "mock-model-1", "messages": [{ "role": "user", "content": long_text }] }),
+        ),
+        (
+            "/v1/messages",
+            serde_json::json!({ "model": "mock-model-1", "max_tokens": 64, "messages": [{ "role": "user", "content": long_text }] }),
+        ),
+    ] {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let chunks: Vec<Result<Vec<u8>, std::io::Error>> = bytes.chunks(64 << 10).map(|c| Ok(c.to_vec())).collect();
+        let response = gateway
+            .client
+            .post(format!("{}{path}", gateway.base))
+            .bearer_auth("synapse_test_key")
+            .header(USER_TOKEN_HEADER, &token)
+            .header("content-type", "application/json")
+            .body(reqwest::Body::wrap_stream(futures::stream::iter(chunks)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+    }
+
+    // A small prompt from the same user is captured, so the large ones were
+    // refused for their size alone
+    gateway.post("/v1/chat/completions", &chat(false), Some(&token)).await;
+    let keys = settled_keys(&store, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(store.keys().len(), 1, "{keys:?}");
+    assert_eq!(
+        sample(&store, &store.keys()[0])["prompt"]["messages"][0]["content"][0]["text"],
+        "Describe this"
+    );
 }
 
 #[tokio::test]
@@ -472,6 +626,7 @@ async fn a_consenting_user_is_captured_on_the_anthropic_passthrough_without_chan
         let response = gateway
             .client
             .post(format!("{}/v1/messages", gateway.base))
+            .bearer_auth("synapse_test_key")
             .header(USER_TOKEN_HEADER, &token)
             .header("content-type", "application/json")
             .body(body.clone())

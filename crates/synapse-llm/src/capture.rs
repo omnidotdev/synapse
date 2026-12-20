@@ -5,7 +5,9 @@
 //! it as a [`UserToken`] extension, so no header forwarding rule can ever
 //! send it to a provider. When a [`SampleSink`] is installed, the completion
 //! handlers copy the caller's prompt (inline media omitted) and, once the
-//! response succeeded, offer the exchange to the sink. Whether the user
+//! response succeeded, offer the exchange to the sink. Only a request made
+//! with a product key (one carrying an app id) the sink captures for is ever
+//! copied, and only when its prompt fits one sample. Whether the user
 //! consented is decided by the sink, off the request path: nothing here
 //! waits on it, and a request without a token is never copied
 //!
@@ -35,15 +37,13 @@ use crate::types::{Choice, ChoiceMessage, CompletionResponse, FinishReason, Stre
 /// Header a product forwards its end user's identity token in
 pub const USER_TOKEN_HEADER: &str = "x-omni-user-token";
 
-/// Product a sample is attributed to when the key is not product-scoped
-pub const DEFAULT_PRODUCT: &str = "synapse";
-
-/// Largest request body whose prompt is copied for capture
+/// Largest request body whose prompt is built for capture
 ///
 /// A larger body is mostly inline media, which is omitted from samples
-/// anyway, and copying it would hold a second large buffer for the life of
-/// the request
-pub const MAX_CAPTURED_BODY_BYTES: u64 = 8 << 20;
+/// anyway. The prompt built from a body at most this large is then held only
+/// when it fits the sink's sample size limit, so no request ever keeps a
+/// copy larger than one sample
+pub const MAX_CAPTURED_BODY_BYTES: usize = 8 << 20;
 
 /// Most output text a stream accumulates for capture; past it the stream is
 /// not captured (its sample would exceed the size cap)
@@ -118,12 +118,17 @@ impl std::fmt::Debug for Exchange {
 
 /// Receives exchanges for capture
 ///
-/// Both methods are called on the request path and must return at once:
+/// Every method is called on the request path and must return at once:
 /// consent verification and storage happen elsewhere
 pub trait SampleSink: Send + Sync {
-    /// Whether a request carrying `token` could be captured; false skips
-    /// copying its prompt. Cheap and synchronous (a cache lookup)
-    fn wants(&self, token: &UserToken) -> bool;
+    /// Whether a request from `product` (the calling key's app id) carrying
+    /// `token` could be captured; false skips copying its prompt. Cheap and
+    /// synchronous (a whitelist and cache lookup)
+    fn wants(&self, token: &UserToken, product: &str) -> bool;
+
+    /// Largest serialized sample kept, in bytes; a larger prompt is never
+    /// held for capture
+    fn max_sample_bytes(&self) -> usize;
 
     /// Hand off a successful exchange, never blocking
     fn offer(&self, exchange: Exchange);
@@ -139,30 +144,42 @@ pub(crate) struct PendingCapture {
 }
 
 impl PendingCapture {
-    /// Start capturing a request when a sink is installed and the caller
-    /// forwarded a user token the sink may want. `prompt` is built only then
+    /// Start capturing a request when a sink is installed, the caller
+    /// forwarded a user token, and the request was made with a product key
+    /// the sink captures for
+    ///
+    /// `body_len` is the size of the body as received (streamed or not).
+    /// `prompt` is built only for a body of at most
+    /// [`MAX_CAPTURED_BODY_BYTES`] and kept only when it fits the sink's
+    /// sample size limit, so an oversized prompt is never queued or held
     pub(crate) fn begin(
         sink: Option<&Arc<dyn SampleSink>>,
         context: &RequestContext,
         endpoint: CaptureEndpoint,
+        body_len: usize,
         prompt: impl FnOnce() -> Value,
     ) -> Option<Self> {
         let sink = sink?;
         let token = context.parts.extensions.get::<UserToken>()?;
-        if body_too_large(&context.parts.headers) || !sink.wants(token) {
+        // Only a product key is ever captured: a key without an app id is a
+        // direct customer's, whose end users never opted in through Omni
+        let product = synapse_auth::resolved_key(&context.parts.extensions)
+            .and_then(|key| key.app_id.as_deref())
+            .filter(|app_id| !app_id.is_empty())?;
+        if body_len > MAX_CAPTURED_BODY_BYTES || !sink.wants(token, product) {
             return None;
         }
-        let product = synapse_auth::resolved_key(&context.parts.extensions)
-            .and_then(|key| key.app_id.clone())
-            .filter(|app_id| !app_id.is_empty())
-            .unwrap_or_else(|| DEFAULT_PRODUCT.to_owned());
+        let prompt = prompt();
+        if !fits(&prompt, sink.max_sample_bytes()) {
+            return None;
+        }
 
         Some(Self {
             sink: Arc::clone(sink),
             token: token.clone(),
-            product,
+            product: product.to_owned(),
             endpoint,
-            prompt: prompt(),
+            prompt,
         })
     }
 
@@ -185,13 +202,29 @@ impl PendingCapture {
     }
 }
 
-/// Whether the request declared a body too large to copy for capture
-fn body_too_large(headers: &http::HeaderMap) -> bool {
-    headers
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|len| len > MAX_CAPTURED_BODY_BYTES)
+/// Whether `value` serializes to at most `limit` bytes, counted without
+/// building the serialized form and stopping once past the limit
+fn fits(value: &Value, limit: usize) -> bool {
+    struct Counter {
+        written: usize,
+        limit: usize,
+    }
+
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written = self.written.saturating_add(buf.len());
+            if self.written > self.limit {
+                return Err(std::io::Error::other("over the sample size limit"));
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    serde_json::to_writer(&mut Counter { written: 0, limit }, value).is_ok()
 }
 
 // -- Prompts --
@@ -505,7 +538,7 @@ impl PendingCapture {
     /// Offer a whole passthrough body's exchange, when its message is
     /// complete
     fn finish_passthrough(self, body: &[u8], is_sse: bool, model: String) {
-        if u64::try_from(body.len()).unwrap_or(u64::MAX) > MAX_CAPTURED_BODY_BYTES {
+        if body.len() > MAX_CAPTURED_BODY_BYTES {
             return;
         }
         let read = if is_sse {
@@ -795,8 +828,12 @@ mod tests {
     }
 
     impl SampleSink for RecordingSink {
-        fn wants(&self, _token: &UserToken) -> bool {
-            true
+        fn wants(&self, _token: &UserToken, product: &str) -> bool {
+            product == "facet"
+        }
+
+        fn max_sample_bytes(&self) -> usize {
+            1024
         }
 
         fn offer(&self, exchange: Exchange) {
@@ -822,6 +859,93 @@ mod tests {
             tool_call: None,
             finish_reason: None,
         })
+    }
+
+    /// A request context carrying a user token and, when given, a key
+    /// scoped to `app_id`
+    fn context(app_id: Option<&str>) -> RequestContext {
+        let mut context = RequestContext::empty();
+        context
+            .parts
+            .extensions
+            .insert(UserToken::new(SecretString::from("token".to_owned())));
+        let key: synapse_auth::ResolvedKey = serde_json::from_value(json!({
+            "userId": "usr_1",
+            "workspaceId": null,
+            "apiKeyId": "key_1",
+            "mode": "managed",
+            "plan": "pro",
+            "appId": app_id,
+        }))
+        .unwrap();
+        synapse_auth::insert_resolved_key(&mut context.parts.extensions, Arc::new(key));
+        context
+    }
+
+    /// Begin a capture, reporting whether the prompt was built
+    fn begin(
+        sink: &Arc<RecordingSink>,
+        context: &RequestContext,
+        body_len: usize,
+        prompt: Value,
+    ) -> (Option<PendingCapture>, bool) {
+        let sink: Arc<dyn SampleSink> = Arc::clone(sink) as Arc<dyn SampleSink>;
+        let mut built = false;
+        let pending = PendingCapture::begin(Some(&sink), context, CaptureEndpoint::Messages, body_len, || {
+            built = true;
+            prompt
+        });
+        (pending, built)
+    }
+
+    #[test]
+    fn only_a_whitelisted_product_key_is_captured() {
+        let sink = Arc::new(RecordingSink::default());
+        let prompt = json!({ "messages": [] });
+
+        let (pending, _) = begin(&sink, &context(Some("facet")), 100, prompt.clone());
+        assert_eq!(pending.map(|p| p.product), Some("facet".to_owned()));
+
+        for app_id in [None, Some(""), Some("third-party")] {
+            let (pending, built) = begin(&sink, &context(app_id), 100, prompt.clone());
+            assert!(pending.is_none(), "{app_id:?} is not captured");
+            assert!(!built, "{app_id:?} never copies its prompt");
+        }
+
+        let mut no_key = RequestContext::empty();
+        no_key
+            .parts
+            .extensions
+            .insert(UserToken::new(SecretString::from("token".to_owned())));
+        let (pending, built) = begin(&sink, &no_key, 100, prompt);
+        assert!(pending.is_none() && !built, "a request without a key is never captured");
+    }
+
+    #[test]
+    fn an_oversized_body_or_prompt_is_never_held() {
+        let sink = Arc::new(RecordingSink::default());
+
+        // The body as received is too large: the prompt is not even built
+        let (pending, built) = begin(&sink, &context(Some("facet")), MAX_CAPTURED_BODY_BYTES + 1, json!({}));
+        assert!(pending.is_none() && !built);
+
+        // The prompt is larger than one sample: built, then dropped at once
+        let large = json!({ "messages": [{ "role": "user", "content": "x".repeat(2048) }] });
+        let (pending, built) = begin(&sink, &context(Some("facet")), 4096, large);
+        assert!(pending.is_none() && built);
+
+        // A body mostly of omitted media still yields a small prompt
+        let small = json!({ "messages": [{ "role": "user", "content": "hi" }] });
+        let (pending, _) = begin(&sink, &context(Some("facet")), MAX_CAPTURED_BODY_BYTES, small);
+        assert!(pending.is_some());
+    }
+
+    #[test]
+    fn prompt_size_is_counted_exactly() {
+        let value = json!({ "a": "bcd" });
+        let len = serde_json::to_vec(&value).unwrap().len();
+        assert!(fits(&value, len));
+        assert!(!fits(&value, len - 1));
     }
 
     #[test]

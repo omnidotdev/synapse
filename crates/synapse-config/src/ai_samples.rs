@@ -7,10 +7,12 @@ pub const DEFAULT_CLAIMS_NAMESPACE: &str = "https://manifold.omni.dev/@omni/clai
 /// Opt-in AI training sample capture
 ///
 /// Prompts and responses are kept only for end users whose own identity
-/// token says they turned on "Help improve Omni's AI". Every value may be
-/// empty (an unset environment variable), which disables the part that needs
-/// it: capture needs storage, the identity provider, and the erasure webhook
-/// secret, and erasure needs storage and the webhook secret
+/// token says they turned on "Help improve Omni's AI", and only on calls
+/// made with a key provisioned for one of Omni's own products (`app_ids`).
+/// Every value may be empty (an unset environment variable), which disables
+/// the part that needs it: capture needs storage, the identity provider, the
+/// erasure webhook secret, and at least one product, and erasure needs
+/// storage and the webhook secret
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AiSamplesConfig {
@@ -34,6 +36,13 @@ pub struct AiSamplesConfig {
     /// How long a consent decision is cached, in seconds
     #[serde(default = "default_decision_ttl")]
     pub decision_cache_ttl_seconds: u64,
+
+    /// Omni products whose calls may be captured: the app ids of their
+    /// product-scoped keys, comma-separated (`AI_SAMPLES_APP_IDS`, e.g.
+    /// `facet,keystone`). Calls with any other key, or a key without an app
+    /// id (a direct customer or a third-party app), are never captured
+    #[serde(default)]
+    pub app_ids: String,
 
     /// Largest serialized sample kept, in bytes
     #[serde(default = "default_max_sample_bytes")]
@@ -116,6 +125,18 @@ impl AiSamplesConfig {
         }
     }
 
+    /// The products whose calls may be captured: each listed app id that is
+    /// a valid slug, lowercase, in order, without repeats
+    pub fn capture_app_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for id in self.app_ids.split(',').map(|id| id.trim().to_ascii_lowercase()) {
+            if is_app_id(&id) && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
     /// Full name of the consent claim
     pub fn consent_claim(&self) -> String {
         let namespace = self.claims_namespace.trim().trim_end_matches('/');
@@ -126,6 +147,15 @@ impl AiSamplesConfig {
         };
         format!("{namespace}/ai_training")
     }
+}
+
+/// Whether `id` has the shape of a product app id (a lowercase slug, as
+/// synapse-api stores it)
+fn is_app_id(id: &str) -> bool {
+    let mut bytes = id.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && id.len() <= 63
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn default_claims_namespace() -> String {
@@ -165,6 +195,13 @@ mod tests {
             "https://manifold.omni.dev/@omni/claims/ai_training"
         );
         assert_eq!(config.max_sample_bytes, 1 << 20);
+        assert!(config.capture_app_ids().is_empty());
+    }
+
+    #[test]
+    fn capture_app_ids_are_a_clean_whitelist() {
+        let config: AiSamplesConfig = toml::from_str(r#"app_ids = " facet, Keystone,,facet, bad id,9x,-x ""#).unwrap();
+        assert_eq!(config.capture_app_ids(), ["facet", "keystone"]);
     }
 
     #[test]

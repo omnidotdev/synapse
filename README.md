@@ -93,11 +93,11 @@ curl https://synapse.omni.dev/v1/messages \
   -d '{"model": "auto", "max_tokens": 512, "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-Send the header on every request for a signed-in user, whether or not they opted in: Synapse decides. Omit it for requests that are not made for a user (background jobs, system prompts). The header never affects the response, is removed before the request reaches any model provider, and is never logged or stored.
+Only calls made with a key provisioned for an Omni product listed in `AI_SAMPLES_APP_IDS` (the key's app id) are ever captured. A direct customer's key, a third-party app's key, or any other product's key is never captured, whatever header it sends. The product may send the header on every request for a signed-in user (Synapse decides), or only for users whose own userinfo says they opted in. Omit it for requests that are not made for a user (background jobs, system prompts). The header never affects the response, is removed before the request reaches any model provider, and is never logged or stored.
 
 ### How consent is checked
 
-Consent is never taken from the request body or from a product. A JWT must carry a valid Gatekeeper signature, issuer, and expiry, and its `https://manifold.omni.dev/@omni/claims/ai_training` claim must be `true`. Synapse then confirms the claim live at Gatekeeper's userinfo endpoint (an opaque token is checked there alone), so a withdrawal takes effect before the token expires. Decisions are cached for about a minute. Verification and storage run in the background after the response, so capture never slows down or fails a request.
+Consent is never taken from the request body or from a product. A JWT must carry a valid Gatekeeper `EdDSA` (Ed25519) signature, issuer, and expiry, and its `https://manifold.omni.dev/@omni/claims/ai_training` claim must be `true`. Synapse then confirms the claim live at Gatekeeper's userinfo endpoint (an opaque token is checked there alone), so a withdrawal takes effect before the token expires. Decisions are cached for about a minute. Verification and storage run in the background after the response, so capture never slows down or fails a request.
 
 ### What is stored
 
@@ -117,15 +117,15 @@ One JSON object per successful completion (streamed or not), at `v1/{user id}/{Y
 }
 ```
 
-`output` is `{ "message", "finishReason" }` for `chat.completions`. Images, audio, files, and documents in the prompt are replaced with a placeholder such as `{"type":"image","omitted":true}`, and extended thinking is left out of both the prompt and the output. A request served through the [Anthropic passthrough](#anthropic-passthrough) is captured the same way, from the body it forwarded and the response Anthropic sent back (JSON or SSE), without changing a byte the caller receives. Nothing else is kept: no API keys, IP addresses, headers, or billing data. Failed requests, streams that end early, and samples over 1 MiB are skipped.
+`output` is `{ "message", "finishReason" }` for `chat.completions`. Images, audio, files, and documents in the prompt are replaced with a placeholder such as `{"type":"image","omitted":true}`, and extended thinking is left out of both the prompt and the output. A request served through the [Anthropic passthrough](#anthropic-passthrough) is captured the same way, from the body it forwarded and the response Anthropic sent back (JSON or SSE), without changing a byte the caller receives. Nothing else is kept: no API keys, IP addresses, headers, or billing data. Failed requests, streams that end early, and samples over 1 MiB are skipped. A prompt over 1 MiB (after media is omitted), or a request body over 8 MiB, is never copied for capture at all, whether the body was sent with a `Content-Length` or chunked.
 
 ### Erasure
 
-Vortex delivers consent and account events to `POST /webhooks/ai-samples` (CloudEvents envelope mode, HMAC-SHA256 hex of the raw body in `x-vortex-signature`). A `platform.consent.changed` event withdrawing `ai_training`, or a `gatekeeper.user.deleted` event, deletes every sample of that user, then repeats the deletion about two minutes later to catch a capture that was still in progress. A storage error answers `500` so the delivery is retried.
+Vortex delivers consent and account events to `POST /webhooks/ai-samples` (CloudEvents envelope mode). Each delivery must carry `X-Vortex-Timestamp` (Unix seconds) and `X-Vortex-Signature-V2` (HMAC-SHA256 hex of `<timestamp>.<raw body>`); a missing or wrong signature, or a timestamp more than five minutes from the gateway's clock, answers `401`. A `platform.consent.changed` event withdrawing `ai_training`, or a `gatekeeper.user.deleted` event, deletes every sample of that user, then records a second pass in the bucket (under `erasures/`) that runs about two minutes later to catch a capture that was still in progress. The second pass is retried every 30 seconds until it succeeds, across restarts. A storage error answers `500` so the delivery is retried.
 
 ### Configuration
 
-Set in the `[ai_samples]` section of the config (see `config/synapse.prod.toml`). Capture is off unless all of storage, `GATEKEEPER_URL`, and the webhook secret are set; Synapse boots normally without them.
+Set in the `[ai_samples]` section of the config (see `config/synapse.prod.toml`). Capture is off unless all of storage, `GATEKEEPER_URL`, the webhook secret, and `AI_SAMPLES_APP_IDS` are set; Synapse boots normally without them.
 
 | Variable | Purpose |
 | --- | --- |
@@ -135,6 +135,7 @@ Set in the `[ai_samples]` section of the config (see `config/synapse.prod.toml`)
 | `AI_SAMPLES_S3_SECRET_ACCESS_KEY` | Bucket secret access key |
 | `AI_SAMPLES_S3_REGION` | Signing region (optional, default `us-east-1`) |
 | `AI_SAMPLES_WEBHOOK_SECRET` | HMAC secret of the Vortex erasure subscription |
+| `AI_SAMPLES_APP_IDS` | Comma-separated app ids of the Omni products whose calls may be captured, e.g. `facet` |
 | `GATEKEEPER_URL` | Gatekeeper base URL, e.g. `https://identity.omni.dev` (also the expected token issuer) |
 | `OMNI_CLAIMS_NAMESPACE` | Consent claim namespace (optional, default `https://manifold.omni.dev/@omni/claims`) |
 
