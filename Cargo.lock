@@ -2379,7 +2379,9 @@ name = "integration-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "axum",
+ "base64",
  "bytes",
  "futures",
  "indexmap 2.14.0",
@@ -4804,10 +4806,18 @@ name = "synapse-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "aws-credential-types",
+ "aws-lc-rs",
+ "aws-sigv4",
+ "aws-smithy-runtime-api",
  "axum",
  "axum-server",
+ "base64",
  "futures-util",
+ "hex",
  "http 1.4.0",
+ "jiff",
  "jwt-compact",
  "mini-moka",
  "reqwest 0.13.3",

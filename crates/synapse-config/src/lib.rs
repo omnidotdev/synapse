@@ -1,5 +1,6 @@
 #![allow(clippy::must_use_candidate)]
 
+pub mod ai_samples;
 pub mod auth;
 pub mod billing;
 pub mod cache;
@@ -27,6 +28,7 @@ pub mod tts;
 
 use serde::Deserialize;
 
+pub use ai_samples::*;
 pub use auth::*;
 pub use billing::*;
 pub use cache::*;
@@ -92,4 +94,7 @@ pub struct Config {
     /// Content guardrails configuration
     #[serde(default)]
     pub guardrails: Option<GuardrailsConfig>,
+    /// Opt-in AI training sample capture and erasure
+    #[serde(default)]
+    pub ai_samples: Option<AiSamplesConfig>,
 }

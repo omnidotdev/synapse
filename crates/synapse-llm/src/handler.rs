@@ -3,7 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing};
@@ -11,6 +11,7 @@ use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use synapse_core::RequestContext;
 
+use crate::capture::{self, CaptureEndpoint, CapturingStream, PendingCapture};
 use crate::charge::{CHARGE_ID_HEADER, ChargeLedger};
 use crate::convert;
 use crate::error::LlmError;
@@ -28,6 +29,31 @@ use crate::types::{CompletionRequest, RequestCost, StreamEvent};
 /// refused ordinary multimodal requests. This matches the upstream providers'
 /// own request size limits
 pub const REQUEST_BODY_LIMIT_BYTES: usize = 32 << 20;
+
+/// A JSON body, read exactly as [`Json`] reads it (same content type check,
+/// limits, and rejections), along with its size in bytes as received,
+/// whether it came with a `Content-Length` or chunked
+struct SizedJson<T>(T, usize);
+
+impl<S, T> FromRequest<S> for SizedJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = request.into_parts();
+        let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let len = bytes.len();
+        let Json(value) = Json::<T>::from_request(Request::from_parts(parts, Body::from(bytes)), state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        Ok(Self(value, len))
+    }
+}
 
 /// Build the LLM router with all endpoints
 pub fn llm_router(state: LlmState) -> Router {
@@ -52,7 +78,7 @@ pub fn llm_router(state: LlmState) -> Router {
 async fn openai_chat_completions(
     State(state): State<LlmState>,
     axum::Extension(context): axum::Extension<RequestContext>,
-    Json(wire_request): Json<OpenAiRequest>,
+    SizedJson(wire_request, body_len): SizedJson<OpenAiRequest>,
 ) -> Response {
     let is_stream = wire_request.stream.unwrap_or(false);
 
@@ -60,17 +86,30 @@ async fn openai_chat_completions(
         return error_to_openai_response(LlmError::InvalidRequest("messages array cannot be empty".to_owned()));
     }
 
+    let capture = PendingCapture::begin(
+        state.sample_sink(),
+        &context,
+        CaptureEndpoint::ChatCompletions,
+        body_len,
+        |max_bytes| capture::openai_prompt(&wire_request, max_bytes),
+    );
     let internal_request: CompletionRequest = wire_request.into();
     let (context, charges) = with_charge_ledger(context);
 
     let response = if is_stream {
         match state.complete_stream(internal_request, context).await {
-            Ok((actual_model, stream)) => openai_stream_response(stream, actual_model, &charges.ids()).into_response(),
+            Ok((actual_model, stream)) => {
+                let stream = with_capture(stream, &actual_model, capture);
+                openai_stream_response(stream, actual_model, &charges.ids()).into_response()
+            }
             Err(e) => error_to_openai_response(e),
         }
     } else {
         match state.complete(internal_request, context).await {
             Ok(response) => {
+                if let Some(capture) = capture {
+                    capture.finish(response.model.clone(), response.clone());
+                }
                 let cost = response.usage.as_ref().and_then(|usage| usage.cost);
                 let wire_response: OpenAiResponse = response.into();
                 with_cost_headers(json_with_charges(wire_response, &charges), cost)
@@ -125,6 +164,18 @@ async fn openai_list_models(
 
     Json(response).into_response()
 }
+
+/// A completion stream, wrapped to offer its exchange for capture once it
+/// completes when the request is being captured
+fn with_capture(stream: EventStream, model: &str, capture: Option<PendingCapture>) -> EventStream {
+    match capture {
+        Some(pending) => Box::pin(CapturingStream::new(stream, model.to_owned(), pending)),
+        None => stream,
+    }
+}
+
+/// A boxed completion event stream
+type EventStream = std::pin::Pin<Box<dyn Stream<Item = Result<StreamEvent, LlmError>> + Send>>;
 
 /// Build a streaming SSE response in `OpenAI` format
 ///
@@ -280,6 +331,15 @@ async fn anthropic_messages(
     // blocks: it is read as its text here, while the forwarded body keeps it
     let mut value = value;
     flatten_system(&mut value);
+    // Read from the body as the gateway parsed it, which is what a
+    // passthrough forwards
+    let capture = PendingCapture::begin(
+        state.sample_sink(),
+        &context,
+        CaptureEndpoint::Messages,
+        body.len(),
+        |max_bytes| capture::anthropic_prompt(&value, max_bytes),
+    );
     let (mut internal_request, unreadable) = match AnthropicRequest::deserialize(&value) {
         Ok(wire_request) => {
             if wire_request.messages.is_empty() {
@@ -305,6 +365,10 @@ async fn anthropic_messages(
         .await
     {
         Ok(PassthroughOutcome::Served(passthrough)) => {
+            let passthrough = match capture {
+                Some(capture) => capture.watch_passthrough(passthrough, &model),
+                None => passthrough,
+            };
             return with_charge_header(passthrough_response(passthrough), &charges);
         }
         Ok(PassthroughOutcome::Translate(resolved)) => resolved.apply(&mut internal_request, &mut context),
@@ -318,6 +382,7 @@ async fn anthropic_messages(
     let response = if is_stream {
         match state.complete_stream(internal_request, context).await {
             Ok((actual_model, stream)) => {
+                let stream = with_capture(stream, &actual_model, capture);
                 anthropic_stream_response(stream, actual_model, &charges.ids()).into_response()
             }
             Err(e) => error_to_anthropic_response(e),
@@ -325,6 +390,9 @@ async fn anthropic_messages(
     } else {
         match state.complete(internal_request, context).await {
             Ok(response) => {
+                if let Some(capture) = capture {
+                    capture.finish(response.model.clone(), response.clone());
+                }
                 let cost = response.usage.as_ref().and_then(|usage| usage.cost);
                 let wire_response: AnthropicResponse = response.into();
                 with_cost_headers(json_with_charges(wire_response, &charges), cost)

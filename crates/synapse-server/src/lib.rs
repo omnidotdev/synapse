@@ -1,3 +1,4 @@
+pub mod ai_samples;
 mod auth;
 #[cfg(test)]
 mod auth_flow_tests;
@@ -41,8 +42,25 @@ impl Server {
     ///
     /// Panics if billing is configured but subsystem `Arc` states have already
     /// been shared (this should never happen during initialization)
-    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     pub async fn new(config: Config) -> anyhow::Result<Self> {
+        Box::pin(Self::build(config, None)).await
+    }
+
+    /// Build the server from configuration, keeping AI training samples in
+    /// `store` instead of the configured bucket
+    ///
+    /// Capture still needs the rest of `[ai_samples]` (the identity provider
+    /// and the erasure webhook secret). Meant for tests and local runs
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if subsystem initialization fails, as [`Self::new`]
+    pub async fn with_sample_store(config: Config, store: Arc<dyn ai_samples::SampleStore>) -> anyhow::Result<Self> {
+        Box::pin(Self::build(config, Some(store))).await
+    }
+
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+    async fn build(config: Config, sample_store: Option<Arc<dyn ai_samples::SampleStore>>) -> anyhow::Result<Self> {
         let listen_address = config
             .server
             .listen_address
@@ -258,6 +276,14 @@ impl Server {
             tracing::info!(ttl_seconds = cache_config.ttl_seconds, "response cache enabled");
         }
 
+        // Opt-in AI training sample capture (consenting users only) and its
+        // erasure webhook
+        let ai_samples = ai_samples::AiSamples::setup(config.ai_samples.as_ref(), sample_store);
+        if let Some(ref sink) = ai_samples.sink {
+            llm_state.set_sample_sink(Arc::clone(sink));
+        }
+        let capture_enabled = ai_samples.sink.is_some();
+
         let mut mcp_state = McpState::new(&config.mcp).await?;
         if let Some(billing) = tool_billing {
             mcp_state = mcp_state.with_billing(billing);
@@ -311,6 +337,12 @@ impl Server {
         // Request context (innermost; collects auth/identity data, runs just before handlers)
         app = app.layer(axum::middleware::from_fn(request_context::request_context_middleware));
 
+        // Strip the end user's token before the request context is built, so
+        // it never reaches a provider, a log line, or a stored sample
+        app = app.layer(axum::middleware::from_fn(move |req, next| {
+            ai_samples::user_token_middleware(capture_enabled, req, next)
+        }));
+
         // Tracing: INFO-level span per HTTP request so gateway request traces are
         // captured by the OpenTelemetry layer. The tower-http default span level is
         // DEBUG, which the `info` subscriber filter drops, so no request spans were
@@ -363,6 +395,12 @@ impl Server {
                 async move { rate_limit::rate_limit_middleware_arc(limiter, concurrency, trusted_hops, req, next).await }
             }));
         }
+
+        // AI sample erasure webhook (Vortex, HMAC-signed; not behind API-key auth)
+        app = app.route(
+            ai_samples::ERASURE_WEBHOOK_PATH,
+            axum::routing::post(ai_samples::erasure_webhook_handler).with_state(ai_samples.erasure),
+        );
 
         // Entitlement gate (inner to auth, so auth runs first and sets BillingIdentity)
         if let Some(ref billing_config) = config.billing
