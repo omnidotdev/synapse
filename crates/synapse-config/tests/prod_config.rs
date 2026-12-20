@@ -367,3 +367,17 @@ fn prod_config_excludes_trial_only_providers() {
         }
     }
 }
+
+/// The gateway sits behind exactly one proxy (the Fractal edge), so the
+/// per-IP limit keys on the right-most X-Forwarded-For entry
+#[test]
+fn prod_config_trusts_one_proxy_hop() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/synapse.prod.toml");
+    let raw = std::fs::read_to_string(path).expect("read prod config");
+    let placeholders = regex::Regex::new(r"\{\{.*?\}\}").expect("placeholder pattern");
+    let expanded = placeholders.replace_all(&raw, "http://placeholder.invalid");
+    let config: synapse_config::Config = toml::from_str(&expanded).expect("parse prod config");
+
+    let client_ip = config.server.client_ip.expect("client_ip configured");
+    assert_eq!(client_ip.trusted_hops, Some(1));
+}

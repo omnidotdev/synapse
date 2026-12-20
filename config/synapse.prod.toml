@@ -10,6 +10,12 @@ listen_address = "[::]:3000"
 enabled = true
 path = "/health"
 
+# The Fractal edge is the only proxy in front of the gateway and sets
+# X-Forwarded-For to the one client address it saw, so the client is the
+# right-most entry. Anything a client puts to its left is never read
+[server.client_ip]
+trusted_hops = 1
+
 [server.rate_limit]
 max_concurrent_per_entity = 8
 
