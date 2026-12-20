@@ -355,11 +355,7 @@ impl Server {
                 .as_ref()
                 .and_then(|client_ip| client_ip.trusted_hops);
             if trusted_hops.is_none() {
-                tracing::warn!(
-                    "server.client_ip.trusted_hops is unset: X-Forwarded-For is trusted for one hop when the \
-                     connection comes from a private address. If Synapse faces the internet directly with no \
-                     proxy, set trusted_hops = 0"
-                );
+                tracing::warn!("{}", rate_limit::UNSET_HOPS_WARNING);
             }
             app = app.layer(axum::middleware::from_fn(move |req, next| {
                 let limiter = Arc::clone(&limiter);
