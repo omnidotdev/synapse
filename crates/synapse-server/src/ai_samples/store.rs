@@ -383,7 +383,7 @@ mod tests {
     fn config(endpoint: &str) -> AiSamplesStorageConfig {
         AiSamplesStorageConfig {
             endpoint: endpoint.to_owned(),
-            bucket: "omni-ai-samples".to_owned(),
+            bucket: "synapse-ai-samples".to_owned(),
             access_key_id: "ak".to_owned(),
             secret_access_key: SecretString::from("sk".to_owned()),
             region: "us-east-1".to_owned(),
@@ -425,7 +425,7 @@ mod tests {
     async fn s3_put_is_signed_and_path_style() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
-            .and(path("/omni-ai-samples/v1/usr_1/2026/12/18/a.json"))
+            .and(path("/synapse-ai-samples/v1/usr_1/2026/12/18/a.json"))
             .and(header_exists("authorization"))
             .and(header_exists("x-amz-content-sha256"))
             .and(header_exists("x-amz-date"))
@@ -443,26 +443,26 @@ mod tests {
         let page = "<ListBucketResult><Contents><Key>v1/usr_1/2026/12/18/a.json</Key></Contents>\
                     <Contents><Key>v1/usr_1/2026/12/19/b.json</Key></Contents></ListBucketResult>";
         Mock::given(method("GET"))
-            .and(path("/omni-ai-samples"))
+            .and(path("/synapse-ai-samples"))
             .and(query_param("prefix", "v1/usr_1/"))
             .respond_with(ResponseTemplate::new(200).set_body_string(page))
             .up_to_n_times(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/omni-ai-samples"))
+            .and(path("/synapse-ai-samples"))
             .and(query_param("prefix", "v1/usr_1/"))
             .respond_with(ResponseTemplate::new(200).set_body_string("<ListBucketResult></ListBucketResult>"))
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
-            .and(path("/omni-ai-samples/v1/usr_1/2026/12/18/a.json"))
+            .and(path("/synapse-ai-samples/v1/usr_1/2026/12/18/a.json"))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
-            .and(path("/omni-ai-samples/v1/usr_1/2026/12/19/b.json"))
+            .and(path("/synapse-ai-samples/v1/usr_1/2026/12/19/b.json"))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
@@ -494,7 +494,7 @@ mod tests {
     async fn s3_scheduled_erasures_are_listed_due_first_and_cleared() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
-            .and(path("/omni-ai-samples/erasures/000000000100/usr_1"))
+            .and(path("/synapse-ai-samples/erasures/000000000100/usr_1"))
             .respond_with(ResponseTemplate::new(200))
             .expect(1)
             .mount(&server)
@@ -503,13 +503,13 @@ mod tests {
                     <Contents><Key>erasures/000000000500/usr_2</Key></Contents>\
                     <Contents><Key>erasures/junk</Key></Contents></ListBucketResult>";
         Mock::given(method("GET"))
-            .and(path("/omni-ai-samples"))
+            .and(path("/synapse-ai-samples"))
             .and(query_param("prefix", "erasures/"))
             .respond_with(ResponseTemplate::new(200).set_body_string(page))
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
-            .and(path("/omni-ai-samples/erasures/000000000100/usr_1"))
+            .and(path("/synapse-ai-samples/erasures/000000000100/usr_1"))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)

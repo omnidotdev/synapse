@@ -230,7 +230,7 @@ mod tests {
         let config: AiSamplesConfig = toml::from_str(
             r#"
             [storage]
-            bucket = "omni-ai-samples"
+            bucket = "synapse-ai-samples"
             endpoint = "http://rustfs:9000"
             access_key_id = "ak"
             "#,
