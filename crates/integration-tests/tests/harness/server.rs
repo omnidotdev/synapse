@@ -28,12 +28,15 @@ impl TestServer {
         let addr = listener.local_addr()?;
 
         tokio::spawn(async move {
-            axum::serve(listener, server.into_router())
-                .with_graceful_shutdown(async move {
-                    shutdown_clone.cancelled().await;
-                })
-                .await
-                .ok();
+            axum::serve(
+                listener,
+                server.into_router().into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                shutdown_clone.cancelled().await;
+            })
+            .await
+            .ok();
         });
 
         let client = reqwest::Client::new();

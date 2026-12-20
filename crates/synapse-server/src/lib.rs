@@ -349,10 +349,18 @@ impl Server {
             let concurrency = rl_config
                 .max_concurrent_per_entity
                 .map(|max| Arc::new(rate_limit::ConcurrencyLimiter::new(max)));
+            let trusted_hops = config
+                .server
+                .client_ip
+                .as_ref()
+                .and_then(|client_ip| client_ip.trusted_hops);
+            if trusted_hops.is_none() {
+                tracing::warn!("{}", rate_limit::UNSET_HOPS_WARNING);
+            }
             app = app.layer(axum::middleware::from_fn(move |req, next| {
                 let limiter = Arc::clone(&limiter);
                 let concurrency = concurrency.clone();
-                async move { rate_limit::rate_limit_middleware_arc(limiter, concurrency, req, next).await }
+                async move { rate_limit::rate_limit_middleware_arc(limiter, concurrency, trusted_hops, req, next).await }
             }));
         }
 
@@ -484,12 +492,17 @@ impl Server {
         let local_addr = listener.local_addr()?;
         tracing::info!(%local_addr, "server listening");
 
-        axum::serve(listener, self.router)
-            .with_graceful_shutdown(async move {
-                shutdown.cancelled().await;
-                tracing::info!("graceful shutdown initiated");
-            })
-            .await?;
+        // expose the socket peer so the per-IP limit can key on it when no
+        // trusted proxy forwarded the client
+        axum::serve(
+            listener,
+            self.router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown.cancelled().await;
+            tracing::info!("graceful shutdown initiated");
+        })
+        .await?;
 
         Ok(())
     }
