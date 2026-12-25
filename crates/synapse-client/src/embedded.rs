@@ -139,56 +139,111 @@ pub fn from_completion_response(resp: llm::CompletionResponse) -> types::ChatRes
 pub fn stream_to_chat_events(
     stream: Pin<Box<dyn Stream<Item = std::result::Result<llm::StreamEvent, synapse_llm::LlmError>> + Send>>,
 ) -> Pin<Box<dyn Stream<Item = Result<types::ChatEvent>> + Send>> {
-    let mapped = stream.filter_map(|result| async move {
-        match result {
-            Err(e) => Some(Err(SynapseClientError::Llm(e.to_string()))),
-            // Billing-only, never surfaced to a client
-            Ok(llm::StreamEvent::PromptTokens(_)) => None,
-            Ok(llm::StreamEvent::Done) => Some(Ok(types::ChatEvent::Done {
-                finish_reason: None,
-                usage: None,
-            })),
-            Ok(llm::StreamEvent::Usage(usage)) => Some(Ok(types::ChatEvent::Done {
-                finish_reason: Some("stop".to_owned()),
-                usage: Some(types::Usage {
-                    prompt_tokens: usage.prompt_tokens,
-                    completion_tokens: usage.completion_tokens,
-                    total_tokens: usage.total_tokens,
-                }),
-            })),
-            Ok(llm::StreamEvent::Delta(delta)) => {
-                // Handle tool calls
-                if let Some(ref tc) = delta.tool_call
-                    && let Some(ref func) = tc.function
-                {
-                    if let (Some(id), Some(name)) = (&tc.id, &func.name) {
-                        return Some(Ok(types::ChatEvent::ToolCallStart {
-                            index: tc.index,
-                            id: id.clone(),
-                            name: name.clone(),
-                        }));
-                    } else if let Some(ref args) = func.arguments {
-                        return Some(Ok(types::ChatEvent::ToolCallDelta {
-                            index: tc.index,
-                            arguments: args.clone(),
-                        }));
-                    }
-                }
-
-                // Handle text content
-                if let Some(content) = delta.content {
-                    return Some(Ok(types::ChatEvent::ContentDelta(content)));
-                }
-
-                None
-            }
-        }
-    });
+    let mapped = stream.flat_map(|result| futures::stream::iter(chat_events(result)));
 
     Box::pin(mapped)
+}
+
+/// Map one internal stream event to the client events it carries. A single
+/// provider chunk can hold a tool call's id and name together with its first
+/// arguments fragment (llama.cpp sends `{` there), and text beside a tool call,
+/// so nothing in it may be dropped
+fn chat_events(result: std::result::Result<llm::StreamEvent, synapse_llm::LlmError>) -> Vec<Result<types::ChatEvent>> {
+    match result {
+        Err(e) => vec![Err(SynapseClientError::Llm(e.to_string()))],
+        // Billing-only, never surfaced to a client
+        Ok(llm::StreamEvent::PromptTokens(_)) => vec![],
+        Ok(llm::StreamEvent::Done) => vec![Ok(types::ChatEvent::Done {
+            finish_reason: None,
+            usage: None,
+        })],
+        Ok(llm::StreamEvent::Usage(usage)) => vec![Ok(types::ChatEvent::Done {
+            finish_reason: Some("stop".to_owned()),
+            usage: Some(types::Usage {
+                prompt_tokens: usage.prompt_tokens,
+                completion_tokens: usage.completion_tokens,
+                total_tokens: usage.total_tokens,
+            }),
+        })],
+        Ok(llm::StreamEvent::Delta(delta)) => {
+            let mut events = Vec::new();
+
+            if let Some(tc) = delta.tool_call
+                && let Some(func) = tc.function
+            {
+                if let (Some(id), Some(name)) = (tc.id, func.name) {
+                    events.push(Ok(types::ChatEvent::ToolCallStart {
+                        index: tc.index,
+                        id,
+                        name,
+                    }));
+                }
+                if let Some(arguments) = func.arguments
+                    && !arguments.is_empty()
+                {
+                    events.push(Ok(types::ChatEvent::ToolCallDelta {
+                        index: tc.index,
+                        arguments,
+                    }));
+                }
+            }
+
+            if let Some(content) = delta.content {
+                events.push(Ok(types::ChatEvent::ContentDelta(content)));
+            }
+
+            events
+        }
+    }
 }
 
 /// Convert an `LlmError` to a `SynapseClientError`
 pub fn from_llm_error(e: &synapse_llm::LlmError) -> SynapseClientError {
     SynapseClientError::Llm(e.to_string())
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn tool_delta(id: Option<&str>, name: Option<&str>, arguments: Option<&str>) -> llm::StreamEvent {
+        llm::StreamEvent::Delta(llm::StreamDelta {
+            index: 0,
+            content: None,
+            tool_call: Some(llm::StreamToolCall {
+                index: 0,
+                id: id.map(str::to_owned),
+                function: Some(llm::StreamFunctionCall {
+                    name: name.map(str::to_owned),
+                    arguments: arguments.map(str::to_owned),
+                }),
+            }),
+            finish_reason: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn keeps_arguments_sent_with_the_tool_call_start() {
+        let chunks = vec![
+            Ok(tool_delta(Some("call_1"), Some("list_review_queue"), Some("{"))),
+            Ok(tool_delta(None, None, Some("\"first\": 20"))),
+            Ok(tool_delta(None, None, Some("}"))),
+        ];
+        let events: Vec<_> = stream_to_chat_events(Box::pin(futures::stream::iter(chunks)))
+            .collect()
+            .await;
+
+        assert!(matches!(
+            events.first(),
+            Some(Ok(types::ChatEvent::ToolCallStart { name, .. })) if name == "list_review_queue"
+        ));
+        let arguments: String = events
+            .iter()
+            .filter_map(|event| match event {
+                Ok(types::ChatEvent::ToolCallDelta { arguments, .. }) => Some(arguments.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(arguments, "{\"first\": 20}");
+    }
 }
