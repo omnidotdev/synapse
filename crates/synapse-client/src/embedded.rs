@@ -109,12 +109,7 @@ pub fn from_completion_response(resp: llm::CompletionResponse) -> types::ChatRes
                         .collect()
                 }),
             },
-            finish_reason: c.finish_reason.map(|r| {
-                serde_json::to_value(&r)
-                    .ok()
-                    .and_then(|v| v.as_str().map(String::from))
-                    .unwrap_or_else(|| format!("{r:?}").to_lowercase())
-            }),
+            finish_reason: c.finish_reason.as_ref().map(finish_reason_name),
         })
         .collect();
 
@@ -135,11 +130,50 @@ pub fn from_completion_response(resp: llm::CompletionResponse) -> types::ChatRes
     }
 }
 
+/// The wire name of a finish reason (`stop`, `length`, ...)
+fn finish_reason_name(reason: &llm::FinishReason) -> String {
+    serde_json::to_value(reason)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_else(|| format!("{reason:?}").to_lowercase())
+}
+
+/// How a streamed completion ends, as told by its deltas so far
+#[derive(Default)]
+struct StreamEnd {
+    finish_reason: Option<llm::FinishReason>,
+    called_tools: bool,
+}
+
+impl StreamEnd {
+    fn note(&mut self, delta: &llm::StreamDelta) {
+        self.called_tools |= delta.tool_call.is_some();
+        if delta.finish_reason.is_some() {
+            self.finish_reason.clone_from(&delta.finish_reason);
+        }
+    }
+
+    /// The reason to report. Some model servers say `stop` after tool calls
+    fn reason(&self) -> Option<String> {
+        let reason = match &self.finish_reason {
+            Some(llm::FinishReason::Stop) if self.called_tools => &llm::FinishReason::ToolCalls,
+            reason => reason.as_ref()?,
+        };
+        Some(finish_reason_name(reason))
+    }
+}
+
 /// Convert an internal `StreamEvent` stream to a client `ChatEvent` stream
+///
+/// The finish reason arrives on a delta, ahead of the event that ends the
+/// stream, so it is carried over to the final `Done`
 pub fn stream_to_chat_events(
     stream: Pin<Box<dyn Stream<Item = std::result::Result<llm::StreamEvent, synapse_llm::LlmError>> + Send>>,
 ) -> Pin<Box<dyn Stream<Item = Result<types::ChatEvent>> + Send>> {
-    let mapped = stream.flat_map(|result| futures::stream::iter(chat_events(result)));
+    let mapped = {
+        let mut end = StreamEnd::default();
+        stream.flat_map(move |result| futures::stream::iter(chat_events(result, &mut end)))
+    };
 
     Box::pin(mapped)
 }
@@ -148,17 +182,20 @@ pub fn stream_to_chat_events(
 /// provider chunk can hold a tool call's id and name together with its first
 /// arguments fragment (llama.cpp sends `{` there), and text beside a tool call,
 /// so nothing in it may be dropped
-fn chat_events(result: std::result::Result<llm::StreamEvent, synapse_llm::LlmError>) -> Vec<Result<types::ChatEvent>> {
+fn chat_events(
+    result: std::result::Result<llm::StreamEvent, synapse_llm::LlmError>,
+    end: &mut StreamEnd,
+) -> Vec<Result<types::ChatEvent>> {
     match result {
         Err(e) => vec![Err(SynapseClientError::Llm(e.to_string()))],
         // Billing-only, never surfaced to a client
         Ok(llm::StreamEvent::PromptTokens(_)) => vec![],
         Ok(llm::StreamEvent::Done) => vec![Ok(types::ChatEvent::Done {
-            finish_reason: None,
+            finish_reason: end.reason(),
             usage: None,
         })],
         Ok(llm::StreamEvent::Usage(usage)) => vec![Ok(types::ChatEvent::Done {
-            finish_reason: Some("stop".to_owned()),
+            finish_reason: end.reason().or_else(|| Some("stop".to_owned())),
             usage: Some(types::Usage {
                 prompt_tokens: usage.prompt_tokens,
                 completion_tokens: usage.completion_tokens,
@@ -166,6 +203,7 @@ fn chat_events(result: std::result::Result<llm::StreamEvent, synapse_llm::LlmErr
             }),
         })],
         Ok(llm::StreamEvent::Delta(delta)) => {
+            end.note(&delta);
             let mut events = Vec::new();
 
             if let Some(tc) = delta.tool_call
@@ -245,5 +283,55 @@ mod stream_tests {
             })
             .collect();
         assert_eq!(arguments, "{\"first\": 20}");
+    }
+
+    fn text_delta(content: Option<&str>, finish_reason: Option<llm::FinishReason>) -> llm::StreamEvent {
+        llm::StreamEvent::Delta(llm::StreamDelta {
+            index: 0,
+            content: content.map(str::to_owned),
+            tool_call: None,
+            finish_reason,
+        })
+    }
+
+    /// The finish reason a stream's first `Done` carries
+    async fn finish_reason(events: Vec<llm::StreamEvent>) -> Option<String> {
+        let mut events = stream_to_chat_events(Box::pin(futures::stream::iter(events.into_iter().map(Ok))));
+        while let Some(event) = events.next().await {
+            if let Ok(types::ChatEvent::Done { finish_reason, .. }) = event {
+                return finish_reason;
+            }
+        }
+        panic!("the stream never finished");
+    }
+
+    #[tokio::test]
+    async fn a_reply_stopped_at_its_length_limit_says_so() {
+        let events = vec![
+            text_delta(Some("Is it a unique"), None),
+            text_delta(None, Some(llm::FinishReason::Length)),
+            llm::StreamEvent::Done,
+        ];
+        assert_eq!(finish_reason(events).await.as_deref(), Some("length"));
+    }
+
+    #[tokio::test]
+    async fn the_finish_reason_outlasts_a_final_usage_event() {
+        let events = vec![
+            text_delta(Some("Half"), Some(llm::FinishReason::Length)),
+            llm::StreamEvent::Usage(llm::Usage::default()),
+            llm::StreamEvent::Done,
+        ];
+        assert_eq!(finish_reason(events).await.as_deref(), Some("length"));
+    }
+
+    #[tokio::test]
+    async fn tool_calls_that_end_in_stop_are_reported_as_tool_calls() {
+        let events = vec![
+            tool_delta(Some("call_1"), Some("search"), Some("{}")),
+            text_delta(None, Some(llm::FinishReason::Stop)),
+            llm::StreamEvent::Done,
+        ];
+        assert_eq!(finish_reason(events).await.as_deref(), Some("tool_calls"));
     }
 }
