@@ -67,12 +67,14 @@ struct Servers {
 }
 
 impl Servers {
+    /// `MockServer::start` reuses servers across tests, so a usage event still
+    /// in flight from one test could land in the next. The builder starts new ones
     async fn start() -> Self {
         Self {
-            cheap: MockServer::start().await,
-            pricey: MockServer::start().await,
-            other: MockServer::start().await,
-            aether: MockServer::start().await,
+            cheap: MockServer::builder().start().await,
+            pricey: MockServer::builder().start().await,
+            other: MockServer::builder().start().await,
+            aether: MockServer::builder().start().await,
         }
     }
 }

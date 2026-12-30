@@ -399,7 +399,6 @@ jobs:
             cd ..
           }
 
-          publish_aur "omnidotdev-synapse-gateway"
           publish_aur "omnidotdev-synapse-gateway-bin"
 
           rm -f ~/.ssh/aur

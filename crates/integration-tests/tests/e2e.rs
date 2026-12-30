@@ -212,17 +212,24 @@ async fn models_lists_from_all_providers() {
 
     let server = TestServer::start(config).await.unwrap();
 
-    // Allow time for background model discovery
-    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+    // Models are discovered in the background, so poll until both providers show
+    // up. A fixed sleep fails on a loaded machine
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
+    let models = loop {
+        let resp = server.client().get(server.url("/v1/models")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
 
-    let resp = server.client().get(server.url("/v1/models")).send().await.unwrap();
+        let json: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(json["object"], "list");
 
-    assert_eq!(resp.status(), 200);
+        let models = json["data"].as_array().unwrap().clone();
+        if models.len() >= 2 || tokio::time::Instant::now() >= deadline {
+            break models;
+        }
 
-    let json: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(json["object"], "list");
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    };
 
-    let models = json["data"].as_array().unwrap();
     // Should have models from both providers (prefixed with provider name)
     assert!(
         models.len() >= 2,
