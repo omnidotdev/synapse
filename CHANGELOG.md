@@ -1,5 +1,11 @@
 # synapse
 
+## 0.2.2
+
+### Patch Changes
+
+- [#204](https://github.com/omnidotdev/synapse/pull/204) [`6c426ed`](https://github.com/omnidotdev/synapse/commit/6c426edee954763241c3aeb95a364ec6bd2e3ab8) Thanks [@coopbri](https://github.com/coopbri)! - Synapse now runs on older Linux systems, including Ubuntu 22.04 and Debian 12.
+
 ## 0.2.1
 
 ### Patch Changes
