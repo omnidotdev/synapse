@@ -19,8 +19,16 @@ async-trait = "0.1.89"
 aws-config = { version = "1.8", features = ["behavior-version-latest"] }
 aws-credential-types = "1.2"
 aws-lc-rs = { version = "1.17", default-features = false, features = ["aws-lc-sys", "alloc"] }
-aws-sdk-bedrock = { version = "1.140", features = ["behavior-version-latest"] }
-aws-sdk-bedrockruntime = { version = "1.129", features = ["behavior-version-latest"] }
+aws-sdk-bedrock = { version = "1.140", default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "rt-tokio",
+] }
+aws-sdk-bedrockruntime = { version = "1.129", default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "rt-tokio",
+] }
 aws-sigv4 = "1.4"
 aws-smithy-runtime-api = "1.11"
 aws-smithy-types = "1.4"
@@ -52,8 +60,8 @@ jiff = "0.2.23"
 jwt-compact = "0.8.0"
 md5 = "0.8"
 mini-moka = "0.10"
-opentelemetry = "0.31"
-opentelemetry-otlp = { version = "0.31", features = [
+opentelemetry = "0.32"
+opentelemetry-otlp = { version = "0.32", features = [
     "logs",
     "metrics",
     "trace",
@@ -62,8 +70,8 @@ opentelemetry-otlp = { version = "0.31", features = [
     "tls",
     "tls-roots",
 ] }
-opentelemetry-semantic-conventions = "0.31"
-opentelemetry_sdk = { version = "0.31", features = ["logs", "metrics", "trace", "rt-tokio"] }
+opentelemetry-semantic-conventions = "0.32"
+opentelemetry_sdk = { version = "0.32", features = ["logs", "metrics", "trace", "rt-tokio"] }
 rand = "0.10"
 redis = { version = "1.2", features = ["tokio-rustls-comp", "connection-manager"] }
 regex = "1.12.3"
@@ -74,7 +82,7 @@ reqwest = { version = "0.13", default-features = false, features = [
     "hickory-dns",
     "query",
 ] }
-rmcp = "1.4.0"
+rmcp = "3"
 rustls = { version = "0.23", features = ["aws-lc-rs"] }
 schemars = "1.2"
 secrecy = "0.10.3"
@@ -110,7 +118,7 @@ tokio-util = "0.7"
 toml = "1.1"
 tonic = "0.14"
 tracing = "0.1"
-tracing-opentelemetry = "0.32"
+tracing-opentelemetry = "0.33"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tower = "0.5.3"
 tower-http = "0.6.8"
