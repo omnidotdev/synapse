@@ -126,16 +126,13 @@ async fn call_tool(
     let content = result
         .content
         .into_iter()
-        .filter_map(|c| {
-            let raw = c.raw;
-            match raw {
-                rmcp::model::RawContent::Text(t) => Some(ContentBlock::Text { text: t.text }),
-                rmcp::model::RawContent::Image(img) => Some(ContentBlock::Image {
-                    data: img.data,
-                    mime_type: img.mime_type,
-                }),
-                _ => None,
-            }
+        .filter_map(|c| match c {
+            rmcp::model::ContentBlock::Text(t) => Some(ContentBlock::Text { text: t.text }),
+            rmcp::model::ContentBlock::Image(img) => Some(ContentBlock::Image {
+                data: img.data,
+                mime_type: img.mime_type,
+            }),
+            _ => None,
         })
         .collect();
 

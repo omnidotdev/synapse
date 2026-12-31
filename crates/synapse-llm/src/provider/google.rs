@@ -3,7 +3,6 @@
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
 use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
@@ -189,7 +188,7 @@ impl Provider for GoogleProvider {
         }
 
         // Google streaming uses SSE with JSON data lines
-        let event_stream = response.bytes_stream().eventsource();
+        let event_stream = super::sse::events(response.bytes_stream());
 
         let mapped = event_stream.flat_map(|result| {
             let events: Vec<Result<StreamEvent, LlmError>> = match result {

@@ -3,7 +3,6 @@
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
 use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
@@ -215,8 +214,7 @@ impl Provider for OpenAiProvider {
             return Err(LlmError::Upstream(format!("provider returned {status}: {body}")));
         }
 
-        let byte_stream = response.bytes_stream();
-        let event_stream = byte_stream.eventsource();
+        let event_stream = super::sse::events(response.bytes_stream());
 
         let mapped = event_stream
             .map(|result| match result {

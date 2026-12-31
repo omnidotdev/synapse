@@ -3,7 +3,6 @@
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
 use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
@@ -289,7 +288,7 @@ impl Provider for AnthropicProvider {
             return Err(LlmError::Upstream(format!("provider returned {status}: {body}")));
         }
 
-        let event_stream = response.bytes_stream().eventsource();
+        let event_stream = super::sse::events(response.bytes_stream());
         let mut state = AnthropicStreamState::new();
 
         // A single SSE event can convert to several internal events (the final
