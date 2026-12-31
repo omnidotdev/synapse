@@ -1,5 +1,11 @@
 # synapse
 
+## 0.2.1
+
+### Patch Changes
+
+- [#202](https://github.com/omnidotdev/synapse/pull/202) [`1515c2b`](https://github.com/omnidotdev/synapse/commit/1515c2b650cfeb9107303901a3989ee69345a695) Thanks [@coopbri](https://github.com/coopbri)! - `synapse --version` now prints the installed version.
+
 ## 0.2.0
 
 ### Minor Changes
