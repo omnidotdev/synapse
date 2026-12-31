@@ -1,5 +1,13 @@
 # synapse
 
+## 0.2.3
+
+### Patch Changes
+
+- [#206](https://github.com/omnidotdev/synapse/pull/206) [`cbe8907`](https://github.com/omnidotdev/synapse/commit/cbe89070718194c285cd1337e53ed881ecdfc18f) Thanks [@coopbri](https://github.com/coopbri)! - Update dependencies with security fixes, covering encrypted connections, tool servers, and tracing.
+
+- [#206](https://github.com/omnidotdev/synapse/pull/206) [`cbe8907`](https://github.com/omnidotdev/synapse/commit/cbe89070718194c285cd1337e53ed881ecdfc18f) Thanks [@coopbri](https://github.com/coopbri)! - Synapse no longer stops when a provider's streamed reply starts with a byte order mark.
+
 ## 0.2.2
 
 ### Patch Changes
